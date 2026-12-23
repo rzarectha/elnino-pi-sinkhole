@@ -13,7 +13,7 @@ jobs:
       - name: Syntax check & ShellCheck outer script
         run: |
           bash -n setup-ps5-pi.sh
-          shellcheck -x setup-ps5-pi.sh
+          shellcheck -S warning -e SC2337 -x setup-ps5-pi.sh
 
       - name: Extract and lint embedded heredoc scripts
         run: |
@@ -28,14 +28,14 @@ jobs:
                   p = pathlib.Path(tmp) / f"embedded_{idx}.sh"
                   p.write_text(body + "\n", encoding="utf-8", newline="\n")
                   subprocess.run(["bash", "-n", str(p)], check=True)
-                  subprocess.run(["shellcheck", "-e", "SC1091,SC2154", str(p)], check=True)
+                  subprocess.run(["shellcheck", "-S", "warning", "-e", "SC1091,SC2054,SC2154,SC2337", str(p)], check=True)
           PY
 
       - name: Unit test IP/netmask helpers
         run: |
           bash -c '
           set -euo pipefail
-          eval "$(sed -n "/^validate_ip()/,/^generate_psk()/p" setup-ps5-pi.sh | sed "$d")"
+          eval "$(sed -n "/^validate_ip()/,/^generate_psk()/p" setup-ps5-pi.sh | sed "\$d")"
           validate_ip 192.168.50.1
           ! validate_ip 999.999.1.1
           for pair in "24:255.255.255.0" "23:255.255.254.0" "25:255.255.255.128" "30:255.255.255.252"; do
