@@ -1,5 +1,5 @@
-# elnino-pi-sinkhole
-Headless Debian CLI bootstrap for Raspberry Pi 4: Wi-Fi AP, DNS sinkhole for Sony domains, nginx host, and auto-synced BreadJS/elnino payloads.
+> **AI Generation Notice:** All scripts, configuration templates, and documentation in this repository were generated entirely by AI (Gemini) and have not been independently audited or verified end-to-end on target hardware. Review `setup-ps5-pi.sh`, firewall/DNS rules, and upstream changes before running them, and use at your own risk.
+
 # pi-elnino-ap
 
 Headless Debian CLI bootstrap for Raspberry Pi 4: sets up a dedicated Wi-Fi access point, DHCP/DNS sinkhole for Sony update/telemetry domains, local `nginx` payload host, and periodic `systemd` sync for [BreadJS/elnino](https://github.com/BreadJS/elnino).
