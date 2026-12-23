@@ -560,7 +560,7 @@ if [[ -s "${PIN_FILE}" && "${FORCE}" != "true" ]]; then
   exit 0
 fi
 
-cd "${REPO_DIR}"
+cd "${REPO_DIR}" || exit 1
 OLD_HEAD="$(git rev-parse HEAD)"
 git fetch --depth 20 origin "${REPO_BRANCH}"
 NEW_HEAD="$(git rev-parse FETCH_HEAD)"
@@ -570,7 +570,8 @@ if [[ "${OLD_HEAD}" == "${NEW_HEAD}" ]]; then
   exit 0
 fi
 
-for required in ${REQUIRED_FILES}; do
+read -r -a req_files <<< "${REQUIRED_FILES}"
+for required in "${req_files[@]}"; do
   if ! git cat-file -e "${NEW_HEAD}:${required}" 2>/dev/null; then
     echo "ABORT: upstream ${NEW_HEAD:0:8} missing '${required}'; keeping ${OLD_HEAD:0:8}" >&2
     exit 1
@@ -612,7 +613,8 @@ EOF
 if [[ ! -d "${REPO_DIR}/.git" ]]; then
   mkdir -p "${REPO_DIR}"
   git clone --depth 20 --branch "${REPO_BRANCH}" "${REPO_URL}" "${REPO_DIR}"
-  for required in ${REQUIRED_FILES}; do
+  read -r -a req_files <<< "${REQUIRED_FILES}"
+  for required in "${req_files[@]}"; do
     [[ -f "${REPO_DIR}/${required}" ]] || die "Cloned repo missing required file: ${required}"
   done
 else
@@ -778,7 +780,7 @@ cmd_wan() {
 
 cmd_check() {
   require_root "check"
-  cd "${REPO_DIR}"
+  cd "${REPO_DIR}" || exit 1
   git fetch -q --depth 20 origin "${REPO_BRANCH}"
   local cur up
   cur="$(git rev-parse HEAD)"
@@ -793,8 +795,8 @@ cmd_check() {
 
 cmd_pin() {
   require_root "pin ${1:-}"
-  local ref="${1:-current}" sha old_head required
-  cd "${REPO_DIR}"
+  local ref="${1:-current}" sha old_head required req_files
+  cd "${REPO_DIR}" || exit 1
   old_head="$(git rev-parse HEAD)"
   if [[ "${ref}" == "current" ]]; then
     sha="${old_head}"
@@ -805,7 +807,8 @@ cmd_pin() {
       sha="$(git rev-parse --verify -q "${ref}^{commit}")" \
         || { echo "Commit or tag not found: ${ref}" >&2; exit 1; }
     fi
-    for required in ${REQUIRED_FILES}; do
+    read -r -a req_files <<< "${REQUIRED_FILES}"
+    for required in "${req_files[@]}"; do
       git cat-file -e "${sha}:${required}" 2>/dev/null \
         || { echo "ABORT: ${sha:0:8} missing '${required}'" >&2; exit 1; }
     done
@@ -829,7 +832,7 @@ cmd_rollback() {
   [[ -s "${PREV_FILE}" ]] || { echo "No previous commit recorded." >&2; exit 1; }
   local prev cur
   prev="$(cat "${PREV_FILE}")"
-  cd "${REPO_DIR}"
+  cd "${REPO_DIR}" || exit 1
   cur="$(git rev-parse HEAD)"
   [[ "${cur}" != "${prev}" ]] || { rm -f "${PREV_FILE}"; echo "Already at ${prev:0:8}; no rollback target." >&2; exit 1; }
   git cat-file -e "${prev}^{commit}" 2>/dev/null || { echo "Previous commit ${prev} not in local history." >&2; exit 1; }

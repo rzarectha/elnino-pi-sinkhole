@@ -1,0 +1,16 @@
+# Local secrets, keys, and runtime artifacts
+*.env
+*.key
+*.crt
+*.pem
+psk*
+*.bak
+*.tmp
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.vscode/
