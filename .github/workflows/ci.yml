@@ -1,1 +1,47 @@
+name: lint-and-test
 
+on:
+  push:
+  pull_request:
+
+jobs:
+  shellcheck-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check & ShellCheck outer script
+        run: |
+          bash -n setup-ps5-pi.sh
+          shellcheck -x setup-ps5-pi.sh
+
+      - name: Extract and lint embedded heredoc scripts
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, tempfile
+
+          src = pathlib.Path("setup-ps5-pi.sh").read_text(encoding="utf-8")
+          blocks = re.findall(r"cat >(?:/usr/local/bin/\S+) <<'EOF'\n(.*?)\nEOF", src, re.S)
+          assert len(blocks) == 4, f"Expected 4 embedded scripts, found {len(blocks)}"
+          with tempfile.TemporaryDirectory() as tmp:
+              for idx, body in enumerate(blocks):
+                  p = pathlib.Path(tmp) / f"embedded_{idx}.sh"
+                  p.write_text(body + "\n", encoding="utf-8", newline="\n")
+                  subprocess.run(["bash", "-n", str(p)], check=True)
+                  subprocess.run(["shellcheck", "-e", "SC1091,SC2154", str(p)], check=True)
+          PY
+
+      - name: Unit test IP/netmask helpers
+        run: |
+          bash -c '
+          set -euo pipefail
+          eval "$(sed -n "/^validate_ip()/,/^generate_psk()/p" setup-ps5-pi.sh | sed "$d")"
+          validate_ip 192.168.50.1
+          ! validate_ip 999.999.1.1
+          for pair in "24:255.255.255.0" "23:255.255.254.0" "25:255.255.255.128" "30:255.255.255.252"; do
+            p="${pair%%:*}"; exp="${pair##*:}"
+            got="$(int_to_ip $(( (0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF )))"
+            [[ "${got}" == "${exp}" ]] || { echo "FAIL /${p}: ${got} != ${exp}"; exit 1; }
+          done
+          echo "All helper tests passed."
+          '
