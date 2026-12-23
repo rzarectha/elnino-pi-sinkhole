@@ -688,15 +688,16 @@ require_root() {
 }
 
 cmd_status() {
-  local rc=0 saved_mode live_fwd live_mode wan_ip head_sha head_date pin_state
+  local rc=0 saved_mode live_fwd fwd_chain live_mode wan_ip head_sha head_date pin_state
   local svc state dns_block dns_manual http_code https_code elf_code ug_code
 
   saved_mode="$(cat "${MODE_FILE}" 2>/dev/null || echo off)"
   live_fwd="$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo '?')"
   if [[ "${EUID}" -eq 0 ]]; then
-    if [[ "${live_fwd}" == "0" ]] && ! nft list chain inet filter forward 2>/dev/null | grep -q "oifname \"${WAN_IFACE}\" accept"; then
+    fwd_chain="$(nft list chain inet filter forward 2>/dev/null || true)"
+    if [[ "${live_fwd}" == "0" ]] && grep -q 'policy drop;' <<< "${fwd_chain}" && ! grep -q "oifname \"${WAN_IFACE}\" accept" <<< "${fwd_chain}"; then
       live_mode="AIR-GAPPED (verified live: ip_forward=0, forward=drop)"
-    elif [[ "${live_fwd}" == "1" ]] && nft list chain inet filter forward 2>/dev/null | grep -q "oifname \"${WAN_IFACE}\" accept"; then
+    elif [[ "${live_fwd}" == "1" ]] && grep -q "oifname \"${WAN_IFACE}\" accept" <<< "${fwd_chain}"; then
       live_mode="FILTERED-WAN (verified live: NAT + RFC1918/DoT/DoH block)"
     else
       live_mode="DEGRADED (ip_forward=${live_fwd}, saved=${saved_mode}; re-run 'sudo ps5-ctl wan ${saved_mode}')"
@@ -721,4 +722,217 @@ cmd_status() {
   echo ""
   echo "--- Services ---"
   for svc in ps5-ap-net nftables hostapd dnsmasq nginx sync-elnino.timer; do
-    state="$(systemctl
+    state="$(systemctl is-active "${svc}" 2>/dev/null)" || true
+    state="${state:-inactive}"
+    printf "  %-20s : %s\n" "${svc}" "${state}"
+    [[ "${state}" == "active" ]] || rc=1
+  done
+
+  echo ""
+  echo "--- Functional Probes ---"
+  dns_block="$(dig +time=2 +tries=1 @"${AP_IP}" update.playstation.net +short 2>/dev/null | head -n1)" || true
+  dns_block="${dns_block:-FAIL}"
+  http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://${AP_IP}/" 2>/dev/null)" || true
+  http_code="${http_code:-000}"
+  https_code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 2 "https://${AP_IP}/" 2>/dev/null)" || true
+  https_code="${https_code:-000}"
+  elf_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://${AP_IP}/elfldr.elf" 2>/dev/null)" || true
+  elf_code="${elf_code:-000}"
+
+  printf "  DNS sinkhole (update) : %s (expected 0.0.0.0)\n" "${dns_block}"
+  [[ "${dns_block}" == "0.0.0.0" ]] || rc=1
+
+  if [[ "${ENABLE_MANUALS_SPOOF}" == "true" ]]; then
+    dns_manual="$(dig +time=2 +tries=1 @"${AP_IP}" manuals.playstation.net +short 2>/dev/null | head -n1)" || true
+    dns_manual="${dns_manual:-FAIL}"
+    ug_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H "Host: manuals.playstation.net" "http://${AP_IP}/document/en/ps5/index.html" 2>/dev/null)" || true
+    ug_code="${ug_code:-000}"
+    printf "  DNS spoof (manuals)   : %s (expected %s)\n" "${dns_manual}" "${AP_IP}"
+    printf "  User Guide redirect   : %s (expected 302)\n" "${ug_code}"
+    [[ "${dns_manual}" == "${AP_IP}" && "${ug_code}" == "302" ]] || rc=1
+  else
+    echo "  DNS spoof (manuals)   : disabled"
+  fi
+
+  printf "  HTTP / HTTPS / ELF    : %s / %s / %s (expected 200)\n" "${http_code}" "${https_code}" "${elf_code}"
+  [[ "${http_code}" == "200" && "${https_code}" == "200" && "${elf_code}" == "200" ]] || rc=1
+
+  echo ""
+  echo "--- Connected Clients ---"
+  if [[ -s /var/lib/misc/dnsmasq.leases ]]; then
+    awk '{printf "  MAC=%-17s IP=%-15s HOST=%s\n", $2, $3, $4}' /var/lib/misc/dnsmasq.leases
+  else
+    echo "  (no active DHCP leases)"
+  fi
+
+  return "${rc}"
+}
+
+cmd_wan() {
+  require_root "wan ${1:-}"
+  local target="${1:-}"
+  [[ "${target}" == "on" || "${target}" == "off" ]] || { echo "Usage: ps5-ctl wan <on|off>" >&2; exit 1; }
+  /usr/local/bin/ps5-render-nft.sh "${target}"
+  echo "WAN forwarding set to: ${target}"
+}
+
+cmd_check() {
+  require_root "check"
+  cd "${REPO_DIR}"
+  git fetch -q --depth 20 origin "${REPO_BRANCH}"
+  local cur up
+  cur="$(git rev-parse HEAD)"
+  up="$(git rev-parse FETCH_HEAD)"
+  if [[ "${cur}" == "${up}" ]]; then
+    echo "Up to date at ${cur:0:8}"
+  else
+    echo "Update available: ${cur:0:8} -> ${up:0:8}"
+    git log --oneline "${cur}..${up}" 2>/dev/null || true
+  fi
+}
+
+cmd_pin() {
+  require_root "pin ${1:-}"
+  local ref="${1:-current}" sha old_head required
+  cd "${REPO_DIR}"
+  old_head="$(git rev-parse HEAD)"
+  if [[ "${ref}" == "current" ]]; then
+    sha="${old_head}"
+  else
+    if git fetch -q --depth 20 origin "${ref}" 2>/dev/null; then
+      sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+    else
+      sha="$(git rev-parse --verify -q "${ref}^{commit}")" \
+        || { echo "Commit or tag not found: ${ref}" >&2; exit 1; }
+    fi
+    for required in ${REQUIRED_FILES}; do
+      git cat-file -e "${sha}:${required}" 2>/dev/null \
+        || { echo "ABORT: ${sha:0:8} missing '${required}'" >&2; exit 1; }
+    done
+    if [[ "${old_head}" != "${sha}" ]]; then
+      printf '%s\n' "${old_head}" >"${PREV_FILE}"
+      git reset --hard "${sha}"
+    fi
+  fi
+  printf '%s\n' "${sha}" >"${PIN_FILE}"
+  echo "Pinned elnino to ${sha:0:8}"
+}
+
+cmd_unpin() {
+  require_root "unpin"
+  rm -f "${PIN_FILE}"
+  echo "Unpinned; automatic sync resumed on branch '${REPO_BRANCH}'"
+}
+
+cmd_rollback() {
+  require_root "rollback"
+  [[ -s "${PREV_FILE}" ]] || { echo "No previous commit recorded." >&2; exit 1; }
+  local prev cur
+  prev="$(cat "${PREV_FILE}")"
+  cd "${REPO_DIR}"
+  cur="$(git rev-parse HEAD)"
+  [[ "${cur}" != "${prev}" ]] || { rm -f "${PREV_FILE}"; echo "Already at ${prev:0:8}; no rollback target." >&2; exit 1; }
+  git cat-file -e "${prev}^{commit}" 2>/dev/null || { echo "Previous commit ${prev} not in local history." >&2; exit 1; }
+  git reset --hard "${prev}"
+  printf '%s\n' "${prev}" >"${PIN_FILE}"
+  rm -f "${PREV_FILE}"
+  echo "Rolled back to ${prev:0:8} and auto-pinned (run 'ps5-ctl unpin' when ready)."
+}
+
+cmd_blocklist_reload() {
+  require_root "blocklist-reload"
+  dnsmasq "${DNSMASQ_TEST_ARGS[@]}"
+  systemctl restart dnsmasq
+  echo "dnsmasq validated and restarted."
+}
+
+cmd_show_psk() {
+  require_root "show-psk"
+  # shellcheck source=/etc/pi-elnino-ap/psk.env
+  source /etc/pi-elnino-ap/psk.env
+  printf 'SSID=%s\nPSK=%s\n' "${AP_SSID}" "${AP_PSK}"
+}
+
+cmd_uninstall() {
+  require_root "uninstall"
+  systemctl disable --now sync-elnino.timer ps5-ap-net.service hostapd.service dnsmasq.service 2>/dev/null || true
+  rm -f /etc/systemd/system/sync-elnino.service /etc/systemd/system/sync-elnino.timer \
+        /etc/systemd/system/ps5-ap-net.service \
+        /etc/systemd/system/hostapd.service.d/ps5-order.conf \
+        /etc/systemd/system/dnsmasq.service.d/ps5-order.conf \
+        /etc/dnsmasq.d/ps5.conf /etc/dnsmasq.d/ps5-blocklist.conf /etc/dnsmasq.d/ps5-upstream.conf \
+        /etc/nginx/sites-enabled/elnino /etc/nginx/sites-available/elnino \
+        /etc/NetworkManager/conf.d/99-unmanage-ps5-ap.conf \
+        /etc/sysctl.d/99-ps5-ap.conf
+  rm -rf /etc/nginx/certs /etc/pi-elnino-ap /var/lib/pi-elnino-ap
+  for f in /etc/nftables.conf /etc/hostapd/hostapd.conf /etc/default/hostapd /etc/nginx/sites-enabled/default /etc/dhcpcd.conf; do
+    if [[ -e "${BACKUP_DIR}${f}" ]]; then
+      cp -a "${BACKUP_DIR}${f}" "${f}"
+    fi
+  done
+  sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true
+  [[ -f /etc/nftables.conf ]] && nft -f /etc/nftables.conf || nft flush ruleset
+  systemctl daemon-reload
+  nginx -t 2>/dev/null && systemctl restart nginx || true
+  rm -f /usr/local/bin/ps5-ap-net.sh /usr/local/bin/ps5-render-nft.sh /usr/local/bin/sync-elnino.sh /usr/local/bin/ps5-ctl
+  echo "Uninstalled pi-elnino-ap. Repo retained at ${REPO_DIR} (remove manually if desired)."
+}
+
+cmd_logs() {
+  case "${1:-dns}" in
+    dns)  journalctl -u dnsmasq -n 50 -f ;;
+    ap)   journalctl -u hostapd -n 50 -f ;;
+    sync) journalctl -u sync-elnino.service -n 50 --no-pager ;;
+    web)  tail -n 50 -f /var/log/nginx/elnino-access.log ;;
+    *)    echo "Usage: ps5-ctl logs <dns|ap|sync|web>" >&2; exit 1 ;;
+  esac
+}
+
+case "${1:-status}" in
+  status)           cmd_status ;;
+  wan)              cmd_wan "${2:-}" ;;
+  check)            cmd_check ;;
+  sync)             require_root "sync"; /usr/local/bin/sync-elnino.sh "${2:-}" ;;
+  pin)              cmd_pin "${2:-current}" ;;
+  unpin)            cmd_unpin ;;
+  rollback)         cmd_rollback ;;
+  blocklist-reload) cmd_blocklist_reload ;;
+  show-psk)         cmd_show_psk ;;
+  uninstall)        cmd_uninstall ;;
+  logs)             cmd_logs "${2:-dns}" ;;
+  *)
+    cat <<USAGE
+Usage: ps5-ctl <command>
+  status                   Show live firewall mode, services, repo, probes, leases
+  wan <on|off>             Toggle filtered WAN NAT vs strict air-gap mode
+  check                    Dry-run check for upstream elnino commits
+  sync [--force]           Fetch & validate BreadJS/elnino (--force clears pin)
+  pin [current|<sha|tag>]  Lock current or upstream commit/tag (pauses auto-sync)
+  unpin                    Resume automatic branch tracking
+  rollback                 Revert to prior commit and auto-pin
+  blocklist-reload         Validate /etc/dnsmasq.d and restart dnsmasq
+  show-psk                 Print configured SSID and WPA2 passphrase
+  logs <dns|ap|sync|web>   View live or recent logs
+  uninstall                Remove managed configs/units and restore backups
+USAGE
+    exit 1
+    ;;
+esac
+EOF
+chmod 755 /usr/local/bin/ps5-ctl
+
+# --- 12. Enable & start services ----------------------------------------------
+dnsmasq --test -7 /etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new
+systemctl daemon-reload
+systemctl enable ps5-ap-net.service nftables.service nginx.service dnsmasq.service hostapd.service sync-elnino.timer
+systemctl restart nftables nginx dnsmasq hostapd
+systemctl start sync-elnino.timer
+
+if [[ "${GENERATED_PSK}" == "true" ]]; then
+  echo ""
+  echo "Generated WPA2 passphrase for '${AP_SSID}': ${AP_PSK}"
+  echo "(Retrieve later via: sudo ps5-ctl show-psk)"
+fi
+
+echo ""
+/usr/local/bin/ps5-ctl status
