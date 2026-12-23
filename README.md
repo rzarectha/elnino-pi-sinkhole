@@ -86,7 +86,3 @@ Before relying on a fresh deployment, verify on the Pi:
 ## Upstream Attribution
 
 Exploit assets and payloads are fetched unmodified from [BreadJS/elnino](https://github.com/BreadJS/elnino). Refer to the upstream repository for firmware compatibility, usage instructions, and licensing.
-
-## License
-
-MIT License — see `LICENSE`.
