@@ -93,8 +93,9 @@ jobs:
           fi
           [[ -z "${RAW_URL_PREFIX}" && -z "${PAGES_URL_PREFIX}" ]]
 
-          # Verify set -E is enabled so ERR trap fires inside functions
+          # Verify set -E and subshell guard prevent duplicate ERR banners
           head -n 3 setup-ps5-pi.sh | grep -q '^set -Eeuo pipefail$'
+          grep -q 'BASH_SUBSHELL > 0' setup-ps5-pi.sh
 
           TMP_DHCPCD="$(mktemp)"
           trap 'rm -f "${TMP_DHCPCD}"' EXIT
@@ -202,12 +203,13 @@ jobs:
           chmod 600 "${WORK}/secret.txt"
           ln -s "${WORK}/secret.txt" "${PAYLOAD_DIR}/evil.elf"
           ln -s "${WORK}/secret.txt" "${PAYLOAD_DIR}/catalog.json.tmp"
+          mkfifo "${PAYLOAD_DIR}/hang.elf"
 
           cat >"${WORK}/repo.env" <<ENV
           AP_IP="10.77.0.1"
           PAYLOAD_DIR="${PAYLOAD_DIR}"
           ENV
-          PS5_CONFIG_ENV="${WORK}/repo.env" "${WORK}/ps5-gen-repo"
+          timeout 5 env PS5_CONFIG_ENV="${WORK}/repo.env" "${WORK}/ps5-gen-repo"
           python3 - "${PAYLOAD_DIR}/catalog.json" "${WORK}/secret.txt" <<'PY'
           import json, os, stat, sys
           data = json.load(open(sys.argv[1]))
@@ -270,7 +272,20 @@ jobs:
           sudo -E "${WORK}/sync-elnino.sh"
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
 
-          # Force sync clears pin and updates to v2
+          # Failed force sync (missing required file) must preserve existing pin
+          git -C "${WORK}/seed" rm -q elfldr.elf
+          git -C "${WORK}/seed" commit -m "broken" >/dev/null
+          git -C "${WORK}/seed" push origin main >/dev/null 2>&1
+          if sudo -E "${WORK}/sync-elnino.sh" --force 2>/dev/null; then
+            echo "FAIL: force sync accepted commit missing elfldr.elf" >&2
+            exit 1
+          fi
+          [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
+          [[ -s "${PS5_PIN_FILE}" ]]
+
+          # Restore valid v2 on origin, then force sync clears pin and updates to v2
+          git -C "${WORK}/seed" reset --hard "${SHA2}" >/dev/null
+          git -C "${WORK}/seed" push --force origin main >/dev/null 2>&1
           sudo -E "${WORK}/sync-elnino.sh" --force
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA2}" ]]
           [[ ! -e "${PS5_PIN_FILE}" ]]
