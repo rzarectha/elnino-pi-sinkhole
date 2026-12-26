@@ -356,6 +356,7 @@ cat >/etc/default/dnsmasq <<'EOF'
 ENABLED=1
 IGNORE_RESOLVCONF=yes
 DNSMASQ_EXCEPT="lo"
+CONFIG_DIR=/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new
 EOF
 
 cat >/etc/dnsmasq.d/ps5-blocklist.conf <<'EOF'
@@ -438,6 +439,8 @@ Requires=ps5-ap-net.service
 [Service]
 ExecStartPost=-/bin/sh -c 'iw dev ${AP_IFACE} set power_save off 2>/dev/null || true'
 EOF
+
+systemctl daemon-reload
 
 # --- 5. hostapd AP config (umask 077 before write) ----------------------------
 (
@@ -757,7 +760,13 @@ server {
     access_log /var/log/nginx/elnino-access.log;
     error_log  /var/log/nginx/elnino-error.log warn;
 
+    gzip off;
     add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+
+    # Rewrite hardcoded raw GitHub payload URLs to local HTTP for air-gapped elfldr
+    sub_filter_types text/javascript application/javascript;
+    sub_filter_once off;
+    sub_filter 'https://raw.githubusercontent.com/BreadJS/elnino/main/' 'http://${AP_IP}/';
 
     location ~ /\. {
         deny all;
