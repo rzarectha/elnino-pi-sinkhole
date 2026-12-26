@@ -2,7 +2,11 @@ name: lint-and-test
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   shellcheck-and-unit:
@@ -11,37 +15,178 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Syntax check & ShellCheck outer script
+        shell: bash
         run: |
           bash -n setup-ps5-pi.sh
-          shellcheck -S warning -e SC2337 -x setup-ps5-pi.sh
+          shellcheck -x setup-ps5-pi.sh
 
-      - name: Extract and lint embedded heredoc scripts
+      - name: Extract and lint all 5 embedded scripts
+        shell: bash
         run: |
           python3 - <<'PY'
           import pathlib, re, subprocess, tempfile
 
           src = pathlib.Path("setup-ps5-pi.sh").read_text(encoding="utf-8")
-          blocks = re.findall(r"cat >(?:/usr/local/bin/\S+) <<'EOF'\n(.*?)\nEOF", src, re.S)
-          assert len(blocks) == 4, f"Expected 4 embedded scripts, found {len(blocks)}"
+          blocks = re.findall(r"cat >(/usr/local/bin/\S+) <<'EOF'\n(.*?)\nEOF", src, re.S)
+          assert len(blocks) == 5, f"Expected 5 embedded scripts, found {len(blocks)}"
           with tempfile.TemporaryDirectory() as tmp:
-              for idx, body in enumerate(blocks):
-                  p = pathlib.Path(tmp) / f"embedded_{idx}.sh"
+              for name, body in blocks:
+                  fname = pathlib.Path(name).name
+                  p = pathlib.Path(tmp) / fname
                   p.write_text(body + "\n", encoding="utf-8", newline="\n")
                   subprocess.run(["bash", "-n", str(p)], check=True)
-                  subprocess.run(["shellcheck", "-S", "warning", "-e", "SC1091,SC2054,SC2154,SC2337", str(p)], check=True)
+                  subprocess.run(["shellcheck", "-e", "SC1091,SC2154", str(p)], check=True)
           PY
 
-      - name: Unit test IP/netmask helpers
+      - name: Unit test IP, subnet overlap, dhcpcd strip, and ps5-gen-repo
+        shell: bash
         run: |
-          bash -c '
           set -euo pipefail
-          eval "$(sed -n "/^validate_ip()/,/^generate_psk()/p" setup-ps5-pi.sh | sed "\$d")"
+          eval "$(sed -n '/^validate_ip()/,/^generate_psk()/p' setup-ps5-pi.sh | sed '$d')"
+          eval "$(sed -n '/^strip_dhcpcd_managed_block()/,/^record_initial_backup()/p' setup-ps5-pi.sh | sed '$d')"
+
           validate_ip 192.168.50.1
-          ! validate_ip 999.999.1.1
-          for pair in "24:255.255.255.0" "23:255.255.254.0" "25:255.255.255.128" "30:255.255.255.252"; do
+          validate_ip 0.0.0.0
+          validate_ip 255.255.255.255
+          for bad in 999.999.1.1 192.168.01.1 192.168.1 256.0.0.1 abc.def.ghi.jkl; do
+            if validate_ip "${bad}"; then
+              echo "FAIL: validate_ip erroneously accepted '${bad}'" >&2
+              exit 1
+            fi
+          done
+
+          for pair in "24:255.255.255.0" "23:255.255.254.0" "25:255.255.255.128" "30:255.255.255.252" "8:255.0.0.0"; do
             p="${pair%%:*}"; exp="${pair##*:}"
             got="$(int_to_ip $(( (0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF )))"
-            [[ "${got}" == "${exp}" ]] || { echo "FAIL /${p}: ${got} != ${exp}"; exit 1; }
+            [[ "${got}" == "${exp}" ]] || { echo "FAIL /${p}: ${got} != ${exp}" >&2; exit 1; }
           done
-          echo "All helper tests passed."
-          '
+
+          cidrs_overlap 192.168.50.1/24 192.168.50.23/24
+          cidrs_overlap 192.168.50.1/24 192.168.50.100/32
+          cidrs_overlap 10.0.0.1/8 10.77.0.1/24
+          if cidrs_overlap 192.168.50.1/24 192.168.1.23/24; then
+            echo "FAIL: non-overlapping subnets flagged as overlapping" >&2
+            exit 1
+          fi
+          if cidrs_overlap 10.77.0.1/24 192.168.50.23/24; then
+            echo "FAIL: 10.77.0.0/24 and 192.168.50.0/24 flagged as overlapping" >&2
+            exit 1
+          fi
+
+          TMP_DHCPCD="$(mktemp)"
+          trap 'rm -f "${TMP_DHCPCD}"' EXIT
+          cat >"${TMP_DHCPCD}" <<'EOF'
+          interface eth0
+          # BEGIN pi-elnino-ap
+          denyinterfaces wlan0
+          # END pi-elnino-ap
+          static ip_address=192.168.1.10/24
+          EOF
+          strip_dhcpcd_managed_block "${TMP_DHCPCD}"
+          if grep -q "denyinterfaces wlan0" "${TMP_DHCPCD}"; then
+            echo "FAIL: managed dhcpcd block was not stripped" >&2
+            exit 1
+          fi
+          grep -q "static ip_address=192.168.1.10/24" "${TMP_DHCPCD}"
+          echo "All unit tests passed."
+
+      - name: Validate rendered nftables, dnsmasq, and nginx configs across matrices
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables dnsmasq-base nginx
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "${WORK}"' EXIT
+
+          # Extract renderers & embedded helpers directly from setup-ps5-pi.sh
+          python3 - "${WORK}" <<'PY'
+          import pathlib, re, sys
+          work = pathlib.Path(sys.argv[1])
+          src = pathlib.Path("setup-ps5-pi.sh").read_text(encoding="utf-8")
+          for name, body in re.findall(r"cat >(/usr/local/bin/\S+) <<'EOF'\n(.*?)\nEOF", src, re.S):
+              p = work / pathlib.Path(name).name
+              p.write_text(body + "\n", encoding="utf-8", newline="\n")
+              p.chmod(0o755)
+          PY
+
+          eval "$(sed -n '/^write_dnsmasq_blocklist_conf()/,/^# --- Pre-flight validation/p' setup-ps5-pi.sh | sed '$d')"
+
+          AP_IFACE="wlan0"
+          WAN_IFACE="eth0"
+          AP_IP="10.77.0.1"
+          AP_MASK="255.255.255.0"
+          DHCP_START="10.77.0.10"
+          DHCP_END="10.77.0.50"
+          REPO_DIR="${WORK}/elnino"
+          PAYLOAD_DIR="${WORK}/payloads"
+          CONFIG_DIR="${WORK}/cfg"
+          RAW_URL_PREFIX="https://raw.githubusercontent.com/BreadJS/elnino/main/"
+          PAGES_URL_PREFIX="https://breadjs.github.io/elnino/"
+          mkdir -p "${REPO_DIR}" "${PAYLOAD_DIR}" "${CONFIG_DIR}/nginx.d"
+
+          # 1. Test all 8 combinations of dnsmasq flags + both WAN modes
+          for wan in off on; do
+            for aaaa in false true; do
+              for logq in false true; do
+                for spoof in false true; do
+                  DNS_LOG_QUERIES="${logq}"
+                  ENABLE_MANUALS_SPOOF="${spoof}"
+                  DDIR="${WORK}/dns_${wan}_${aaaa}_${logq}_${spoof}"
+                  mkdir -p "${DDIR}"
+                  write_dnsmasq_blocklist_conf "${DDIR}/ps5-blocklist.conf"
+                  write_dnsmasq_main_conf "${aaaa}" "${DDIR}/ps5.conf"
+
+                  # Render nftables + upstream via actual ps5-render-nft.sh
+                  cat >"${WORK}/test.env" <<ENV
+          AP_IFACE="wlan0"
+          WAN_IFACE="eth0"
+          MGMT_IFACES="tailscale0"
+          SSH_PORTS="22 2222"
+          SSH_PORT="22"
+          ENV
+                  PS5_CONFIG_ENV="${WORK}/test.env" "${WORK}/ps5-render-nft.sh" --render-only                     "${wan}" "${WORK}/nft_${wan}.conf" "${DDIR}/ps5-upstream.conf"
+
+                  sudo dnsmasq --test --conf-file=/dev/null -7 "${DDIR}" >/dev/null
+                done
+              done
+            done
+            sudo nft -c -f "${WORK}/nft_${wan}.conf"
+          done
+
+          # 2. Test nginx rendered site config with real nginx -t
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1             -keyout "${WORK}/ps5.key" -out "${WORK}/ps5.crt"             -subj "/CN=manuals.playstation.net" 2>/dev/null
+          write_nginx_site_conf "${WORK}/elnino.site" "${WORK}/ps5.crt" "${WORK}/ps5.key"             "${CONFIG_DIR}/nginx.d/*.conf" "${WORK}/access.log" "${WORK}/error.log"
+          cat >"${WORK}/nginx.conf" <<NGX
+          pid ${WORK}/nginx.pid;
+          events {}
+          http {
+              include /etc/nginx/mime.types;
+              client_body_temp_path ${WORK}/body;
+              proxy_temp_path ${WORK}/proxy;
+              fastcgi_temp_path ${WORK}/fastcgi;
+              uwsgi_temp_path ${WORK}/uwsgi;
+              scgi_temp_path ${WORK}/scgi;
+              include ${WORK}/elnino.site;
+          }
+          NGX
+          sudo nginx -t -c "${WORK}/nginx.conf"
+
+          # 3. Test ps5-gen-repo end-to-end
+          printf 'ELF' > "${PAYLOAD_DIR}/demo.elf"
+          printf 'BIN' > "${PAYLOAD_DIR}/tool.bin"
+          printf 'SELF' > "${PAYLOAD_DIR}/pldmgr.elf"
+          cat >"${WORK}/repo.env" <<ENV
+          AP_IP="10.77.0.1"
+          PAYLOAD_DIR="${PAYLOAD_DIR}"
+          ENV
+          PS5_CONFIG_ENV="${WORK}/repo.env" "${WORK}/ps5-gen-repo"
+          python3 - "${PAYLOAD_DIR}/catalog.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          ids = [p["id"] for p in data["payloads"]]
+          assert ids == ["demo", "tool"], f"Unexpected catalog ids: {ids}"
+          assert data["payloads"][0]["url"] == "http://10.77.0.1/my-payloads/demo.elf"
+          PY
+          echo "All config matrix & generator tests passed."
