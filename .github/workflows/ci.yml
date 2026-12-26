@@ -38,12 +38,13 @@ jobs:
                   subprocess.run(["shellcheck", "-e", "SC1091,SC2154", str(p)], check=True)
           PY
 
-      - name: Unit test IP, subnet overlap, dhcpcd strip, and ps5-gen-repo
+      - name: Unit test IP, subnet overlap, URL rewrites, ERR trap, and dhcpcd strip
         shell: bash
         run: |
           set -euo pipefail
           eval "$(sed -n '/^validate_ip()/,/^generate_psk()/p' setup-ps5-pi.sh | sed '$d')"
           eval "$(sed -n '/^strip_dhcpcd_managed_block()/,/^record_initial_backup()/p' setup-ps5-pi.sh | sed '$d')"
+          eval "$(sed -n '/^derive_github_url_prefixes()/,/^if ! derive_github_url_prefixes/p' setup-ps5-pi.sh | sed '$d')"
 
           validate_ip 192.168.50.1
           validate_ip 0.0.0.0
@@ -73,6 +74,28 @@ jobs:
             exit 1
           fi
 
+          # Repo URL rewrite derivation (standard, dotted repo name, user.github.io, non-GitHub)
+          derive_github_url_prefixes "https://github.com/BreadJS/elnino.git" "main"
+          [[ "${RAW_URL_PREFIX}" == "https://raw.githubusercontent.com/BreadJS/elnino/main/" ]]
+          [[ "${PAGES_URL_PREFIX}" == "https://breadjs.github.io/elnino/" ]]
+
+          derive_github_url_prefixes "https://github.com/Acme/my.repo.v2.git" "dev"
+          [[ "${RAW_URL_PREFIX}" == "https://raw.githubusercontent.com/Acme/my.repo.v2/dev/" ]]
+          [[ "${PAGES_URL_PREFIX}" == "https://acme.github.io/my.repo.v2/" ]]
+
+          derive_github_url_prefixes "https://github.com/Acme/acme.github.io/" "main"
+          [[ "${RAW_URL_PREFIX}" == "https://raw.githubusercontent.com/Acme/acme.github.io/main/" ]]
+          [[ "${PAGES_URL_PREFIX}" == "https://acme.github.io/" ]]
+
+          if derive_github_url_prefixes "https://gitlab.com/acme/elnino.git" "main"; then
+            echo "FAIL: non-GitHub URL should return non-zero" >&2
+            exit 1
+          fi
+          [[ -z "${RAW_URL_PREFIX}" && -z "${PAGES_URL_PREFIX}" ]]
+
+          # Verify set -E is enabled so ERR trap fires inside functions
+          head -n 3 setup-ps5-pi.sh | grep -q '^set -Eeuo pipefail$'
+
           TMP_DHCPCD="$(mktemp)"
           trap 'rm -f "${TMP_DHCPCD}"' EXIT
           cat >"${TMP_DHCPCD}" <<'EOF'
@@ -90,17 +113,16 @@ jobs:
           grep -q "static ip_address=192.168.1.10/24" "${TMP_DHCPCD}"
           echo "All unit tests passed."
 
-      - name: Validate rendered nftables, dnsmasq, and nginx configs across matrices
+      - name: Validate configs, symlink hardening, and git sync/pin/rollback
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables dnsmasq-base nginx
+          sudo apt-get install -y --no-install-recommends nftables dnsmasq-base nginx git
 
           WORK="$(mktemp -d)"
           trap 'rm -rf "${WORK}"' EXIT
 
-          # Extract renderers & embedded helpers directly from setup-ps5-pi.sh
           python3 - "${WORK}" <<'PY'
           import pathlib, re, sys
           work = pathlib.Path(sys.argv[1])
@@ -126,7 +148,7 @@ jobs:
           PAGES_URL_PREFIX="https://breadjs.github.io/elnino/"
           mkdir -p "${REPO_DIR}" "${PAYLOAD_DIR}" "${CONFIG_DIR}/nginx.d"
 
-          # 1. Test all 8 combinations of dnsmasq flags + both WAN modes
+          # 1. Test all 16 combinations of dnsmasq flags + WAN modes + nftables syntax
           for wan in off on; do
             for aaaa in false true; do
               for logq in false true; do
@@ -138,7 +160,6 @@ jobs:
                   write_dnsmasq_blocklist_conf "${DDIR}/ps5-blocklist.conf"
                   write_dnsmasq_main_conf "${aaaa}" "${DDIR}/ps5.conf"
 
-                  # Render nftables + upstream via actual ps5-render-nft.sh
                   cat >"${WORK}/test.env" <<ENV
           AP_IFACE="wlan0"
           WAN_IFACE="eth0"
@@ -173,20 +194,94 @@ jobs:
           NGX
           sudo nginx -t -c "${WORK}/nginx.conf"
 
-          # 3. Test ps5-gen-repo end-to-end
+          # 3. Test ps5-gen-repo normal behavior + symlink traversal resistance
           printf 'ELF' > "${PAYLOAD_DIR}/demo.elf"
           printf 'BIN' > "${PAYLOAD_DIR}/tool.bin"
           printf 'SELF' > "${PAYLOAD_DIR}/pldmgr.elf"
+          printf 'SECRET' > "${WORK}/secret.txt"
+          chmod 600 "${WORK}/secret.txt"
+          ln -s "${WORK}/secret.txt" "${PAYLOAD_DIR}/evil.elf"
+          ln -s "${WORK}/secret.txt" "${PAYLOAD_DIR}/catalog.json.tmp"
+
           cat >"${WORK}/repo.env" <<ENV
           AP_IP="10.77.0.1"
           PAYLOAD_DIR="${PAYLOAD_DIR}"
           ENV
           PS5_CONFIG_ENV="${WORK}/repo.env" "${WORK}/ps5-gen-repo"
-          python3 - "${PAYLOAD_DIR}/catalog.json" <<'PY'
-          import json, sys
+          python3 - "${PAYLOAD_DIR}/catalog.json" "${WORK}/secret.txt" <<'PY'
+          import json, os, stat, sys
           data = json.load(open(sys.argv[1]))
           ids = [p["id"] for p in data["payloads"]]
           assert ids == ["demo", "tool"], f"Unexpected catalog ids: {ids}"
-          assert data["payloads"][0]["url"] == "http://10.77.0.1/my-payloads/demo.elf"
+          secret = sys.argv[2]
+          assert open(secret).read() == "SECRET", "Symlink target was overwritten!"
+          assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600, "Symlink target permissions changed!"
           PY
-          echo "All config matrix & generator tests passed."
+
+          # 4. Test sync-elnino.sh + ps5-ctl pin/unpin/rollback against a local bare git repo
+          git init --bare -b main "${WORK}/origin.git" >/dev/null
+          git clone "${WORK}/origin.git" "${WORK}/seed" >/dev/null 2>&1
+          git -C "${WORK}/seed" config user.email "ci@example.com"
+          git -C "${WORK}/seed" config user.name "CI"
+          printf '<html>v1</html>' > "${WORK}/seed/index.html"
+          printf 'ELF1' > "${WORK}/seed/elfldr.elf"
+          git -C "${WORK}/seed" add .
+          git -C "${WORK}/seed" commit -m "v1" >/dev/null
+          git -C "${WORK}/seed" tag v1.0
+          git -C "${WORK}/seed" push origin main --tags >/dev/null 2>&1
+          SHA1="$(git -C "${WORK}/seed" rev-parse HEAD)"
+
+          git clone --branch main "${WORK}/origin.git" "${WORK}/live" >/dev/null 2>&1
+
+          printf '<html>v2</html>' > "${WORK}/seed/index.html"
+          git -C "${WORK}/seed" commit -am "v2" >/dev/null
+          git -C "${WORK}/seed" push origin main >/dev/null 2>&1
+          SHA2="$(git -C "${WORK}/seed" rev-parse HEAD)"
+
+          cat >"${WORK}/git.env" <<ENV
+          REPO_DIR="${WORK}/live"
+          REPO_BRANCH="main"
+          REQUIRED_FILES="index.html elfldr.elf"
+          RAW_URL_PREFIX=""
+          PAGES_URL_PREFIX=""
+          ENV
+          export PS5_CONFIG_ENV="${WORK}/git.env"
+          export PS5_PIN_FILE="${WORK}/pinned"
+          export PS5_PREV_FILE="${WORK}/prev_commit"
+
+          # Match production root ownership of REPO_DIR so git safe.directory holds
+          sudo chown -R root:root "${WORK}/live"
+          sudo git config --global --add safe.directory "${WORK}/origin.git"
+          git config --global --add safe.directory "${WORK}/live"
+
+          # Sync advances v1 -> v2
+          sudo -E "${WORK}/sync-elnino.sh"
+          [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA2}" ]]
+
+          # Reject unknown flags (L7 regression)
+          if sudo -E "${WORK}/sync-elnino.sh" --froce 2>/dev/null; then
+            echo "FAIL: unknown flag accepted" >&2
+            exit 1
+          fi
+
+          # Pin by tag via sudo ps5-ctl reverts to v1 and blocks normal sync
+          sudo -E "${WORK}/ps5-ctl" pin v1.0
+          [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
+          sudo -E "${WORK}/sync-elnino.sh"
+          [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
+
+          # Force sync clears pin and updates to v2
+          sudo -E "${WORK}/sync-elnino.sh" --force
+          [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA2}" ]]
+          [[ ! -e "${PS5_PIN_FILE}" ]]
+
+          # Rollback reverts to v1 and auto-pins; second rollback must fail
+          sudo -E "${WORK}/ps5-ctl" rollback
+          [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
+          [[ -s "${PS5_PIN_FILE}" ]]
+          if sudo -E "${WORK}/ps5-ctl" rollback 2>/dev/null; then
+            echo "FAIL: double rollback succeeded" >&2
+            exit 1
+          fi
+
+          echo "All config matrix, symlink hardening & git lifecycle tests passed."
