@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 # Everything is inside main() so a truncated copy fails before changing anything.
 # Do not indent the body: heredoc terminators must stay at column 0.
 main() {
 
 # ==============================================================================
-# pi-elnino-ap (v4) — Raspberry Pi 4 Isolated PS5 Exploit Host & AP Setup
+# pi-elnino-ap (v4.1) — Raspberry Pi 4 Isolated PS5 Exploit Host & AP Setup
 #
 # AI Generation Notice:
 # This script and its generated configs/helpers were generated with AI assistance
@@ -20,6 +20,7 @@ BACKUP_DIR="/var/backups/pi-elnino-ap/orig"
 PAYLOAD_DIR="/opt/ps5-payloads"
 CURRENT_STEP="pre-flight"
 SYSTEM_MUTATED="false"
+ERR_REPORTED="false"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
@@ -27,6 +28,8 @@ warn() { echo "WARN: $*" >&2; }
 # shellcheck disable=SC2317
 on_error() {
   local rc="$1" line="$2"
+  [[ "${ERR_REPORTED}" == "true" ]] && return 0
+  ERR_REPORTED="true"
   echo "" >&2
   echo "==================================================================" >&2
   echo "INSTALL FAILED during step: ${CURRENT_STEP} (line ${line}, exit ${rc})" >&2
@@ -568,13 +571,28 @@ if [[ "${IS_FRESH_INSTALL}" == "true" ]]; then
 fi
 
 # Derive GitHub raw & Pages rewrite prefixes from REPO_URL + REPO_BRANCH
-RAW_URL_PREFIX=""
-PAGES_URL_PREFIX=""
-if [[ "${REPO_URL}" =~ github\.com[:/]([^/]+)/([^/.]+)(\.git)?/?$ ]]; then
-  GH_OWNER="${BASH_REMATCH[1]}"
-  GH_REPO="${BASH_REMATCH[2]}"
-  RAW_URL_PREFIX="https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}/${REPO_BRANCH}/"
-  PAGES_URL_PREFIX="https://${GH_OWNER,,}.github.io/${GH_REPO}/"
+derive_github_url_prefixes() {
+  local url="$1" branch="$2" clean owner repo
+  RAW_URL_PREFIX=""
+  PAGES_URL_PREFIX=""
+  clean="${url%/}"
+  clean="${clean%.git}"
+  if [[ "${clean}" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
+    owner="${BASH_REMATCH[1]}"
+    repo="${BASH_REMATCH[2]}"
+    RAW_URL_PREFIX="https://raw.githubusercontent.com/${owner}/${repo}/${branch}/"
+    if [[ "${repo,,}" == "${owner,,}.github.io" ]]; then
+      PAGES_URL_PREFIX="https://${owner,,}.github.io/"
+    else
+      PAGES_URL_PREFIX="https://${owner,,}.github.io/${repo}/"
+    fi
+    return 0
+  fi
+  return 1
+}
+
+if ! derive_github_url_prefixes "${REPO_URL}" "${REPO_BRANCH}"; then
+  warn "REPO_URL '${REPO_URL}' is not a standard GitHub URL; automatic nginx sub_filter rewrite rules disabled."
 fi
 
 # --- Persist configuration safely (%q escaping; secrets in 0600 file) ---------
@@ -1052,11 +1070,12 @@ cat >/usr/local/bin/sync-elnino.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 umask 022
+CONFIG_ENV="${PS5_CONFIG_ENV:-/etc/pi-elnino-ap/config.env}"
 # shellcheck source=/etc/pi-elnino-ap/config.env
-source /etc/pi-elnino-ap/config.env
+source "${CONFIG_ENV}"
 
-PIN_FILE="/etc/pi-elnino-ap/pinned"
-PREV_FILE="/var/lib/pi-elnino-ap/prev_commit"
+PIN_FILE="${PS5_PIN_FILE:-/etc/pi-elnino-ap/pinned}"
+PREV_FILE="${PS5_PREV_FILE:-/var/lib/pi-elnino-ap/prev_commit}"
 FORCE="false"
 
 if (( $# > 1 )); then
@@ -1097,6 +1116,9 @@ warn_unhandled_urls() {
 }
 
 cd "${REPO_DIR}" || exit 1
+if [[ -f "${REPO_DIR}/.git/shallow" ]]; then
+  git fetch --unshallow origin "${REPO_BRANCH}" 2>/dev/null || true
+fi
 OLD_HEAD="$(git rev-parse HEAD)"
 git fetch origin "${REPO_BRANCH}"
 NEW_HEAD="$(git rev-parse FETCH_HEAD)"
@@ -1157,8 +1179,8 @@ Unit=sync-elnino.service
 WantedBy=timers.target
 EOF
 
-# --- 8. Atomic clone or sync BreadJS/elnino (full history; world-readable) ----
-CURRENT_STEP="clone or sync elnino repository"
+# --- 8. Atomic initial clone of BreadJS/elnino (re-runs leave checkout intact)
+CURRENT_STEP="clone or verify elnino repository"
 (
   umask 022
   if [[ ! -d "${REPO_DIR}/.git" ]]; then
@@ -1175,12 +1197,15 @@ CURRENT_STEP="clone or sync elnino repository"
     mv "${TMP_CLONE}" "${REPO_DIR}"
     trap - EXIT
   else
-    # Unshallow if migrating from an older shallow clone so check/rollback/pin always work
-    if [[ -f "${REPO_DIR}/.git/shallow" ]]; then
-      git -C "${REPO_DIR}" fetch --unshallow origin "${REPO_BRANCH}" 2>/dev/null || true
-    fi
     git -C "${REPO_DIR}" remote set-url origin "${REPO_URL}"
-    /usr/local/bin/sync-elnino.sh
+    read -r -a req_files <<< "${REQUIRED_FILES}"
+    for required in "${req_files[@]}"; do
+      if [[ ! -f "${REPO_DIR}/${required}" ]]; then
+        warn "Existing clone at ${REPO_DIR} is missing '${required}'; run 'sudo ps5-ctl sync' to repair or update."
+      fi
+    done
+    CUR_SHA="$(git -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "Keeping existing elnino checkout at ${CUR_SHA} (update explicitly via 'sudo ps5-ctl sync')."
   fi
 )
 
@@ -1223,40 +1248,64 @@ TARGET_DIR="${PAYLOAD_DIR:-/opt/ps5-payloads}"
 mkdir -p "${TARGET_DIR}"
 
 python3 - "${TARGET_DIR}" "${AP_IP}" <<'PY'
-import datetime, hashlib, json, os, re, sys, urllib.parse
+import datetime, errno, hashlib, json, os, re, stat, sys, tempfile, urllib.parse
 
 payload_dir, ap_ip = sys.argv[1], sys.argv[2]
+if os.path.islink(payload_dir) or not os.path.isdir(payload_dir):
+    sys.exit(f"ERROR: Payload directory must be a real directory (not a symlink): {payload_dir}")
+
+open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
 items = []
 seen_ids = set()
 
 for fname in sorted(os.listdir(payload_dir)):
+    if not fname.lower().endswith((".elf", ".bin")):
+        continue
     fpath = os.path.join(payload_dir, fname)
-    if not os.path.isfile(fpath) or not fname.lower().endswith((".elf", ".bin")):
+    if os.path.islink(fpath):
+        print(f"Skipping symlink: {fname}")
         continue
 
     try:
-        os.chmod(fpath, 0o644)
-    except PermissionError:
-        pass
+        fd = os.open(fpath, open_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOENT, errno.EACCES):
+            print(f"Skipping unreadable or symlinked entry: {fname}")
+            continue
+        raise
 
-    stem = os.path.splitext(fname)[0]
-    slug = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-") or "payload"
-    if slug == "pldmgr":
-        print(f"Skipping {fname} (Payload Manager rejects self-entries in custom repos)")
-        continue
-    base_slug = slug
-    i = 2
-    while slug in seen_ids:
-        slug = f"{base_slug}-{i}"
-        i += 1
-    seen_ids.add(slug)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            continue
 
-    h = hashlib.sha256()
-    with open(fpath, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
+        stem = os.path.splitext(fname)[0]
+        slug = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-") or "payload"
+        if slug == "pldmgr":
+            print(f"Skipping {fname} (Payload Manager rejects self-entries in custom repos)")
+            continue
 
-    st = os.stat(fpath)
+        try:
+            os.fchmod(fd, 0o644)
+        except PermissionError:
+            pass
+
+        base_slug = slug
+        i = 2
+        while slug in seen_ids:
+            slug = f"{base_slug}-{i}"
+            i += 1
+        seen_ids.add(slug)
+
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
     mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
     size_kb = st.st_size / 1024.0
 
@@ -1274,12 +1323,23 @@ for fname in sorted(os.listdir(payload_dir)):
 
 catalog = {"name": "Pi Local Payloads", "payloads": items}
 out_path = os.path.join(payload_dir, "catalog.json")
-tmp_path = out_path + ".tmp"
-with open(tmp_path, "w", encoding="utf-8") as f:
-    json.dump(catalog, f, indent=2)
-    f.write("\n")
-os.chmod(tmp_path, 0o644)
-os.replace(tmp_path, out_path)
+tmp_fd, tmp_path = tempfile.mkstemp(dir=payload_dir, prefix=".catalog.", suffix=".tmp")
+try:
+    os.fchmod(tmp_fd, 0o644)
+    with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+        tmp_fd = -1
+        json.dump(catalog, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, out_path)
+except Exception:
+    if tmp_fd != -1:
+        os.close(tmp_fd)
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+
 print(f"Wrote {out_path} with {len(items)} payload(s).")
 PY
 EOF
@@ -1303,14 +1363,15 @@ CURRENT_STEP="install ps5-ctl"
 cat >/usr/local/bin/ps5-ctl <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+CONFIG_ENV="${PS5_CONFIG_ENV:-/etc/pi-elnino-ap/config.env}"
 # shellcheck source=/etc/pi-elnino-ap/config.env
-source /etc/pi-elnino-ap/config.env
+source "${CONFIG_ENV}"
 
-PIN_FILE="/etc/pi-elnino-ap/pinned"
-PREV_FILE="/var/lib/pi-elnino-ap/prev_commit"
-MODE_FILE="/etc/pi-elnino-ap/wan_mode"
-HOSTS_FILE="/etc/dnsmasq.d/ps5-hosts.conf"
-BACKUP_DIR="/var/backups/pi-elnino-ap/orig"
+PIN_FILE="${PS5_PIN_FILE:-/etc/pi-elnino-ap/pinned}"
+PREV_FILE="${PS5_PREV_FILE:-/var/lib/pi-elnino-ap/prev_commit}"
+MODE_FILE="${PS5_MODE_FILE:-/etc/pi-elnino-ap/wan_mode}"
+HOSTS_FILE="${PS5_HOSTS_FILE:-/etc/dnsmasq.d/ps5-hosts.conf}"
+BACKUP_DIR="${PS5_BACKUP_DIR:-/var/backups/pi-elnino-ap/orig}"
 DNSMASQ_TEST_ARGS=(--test -7 "/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new")
 
 require_root() {
@@ -1751,7 +1812,7 @@ cmd_show_psk() {
 
 cmd_uninstall() {
   require_root "uninstall ${1:-}"
-  local assume_yes="false" reply kind f
+  local assume_yes="false" reply kind f custom_archive="" saved_custom="false"
   if [[ "${1:-}" == "--yes" || "${1:-}" == "-y" ]]; then
     assume_yes="true"
   elif [[ -n "${1:-}" ]]; then
@@ -1764,8 +1825,21 @@ cmd_uninstall() {
       echo "Refusing non-interactive uninstall without --yes." >&2
       exit 1
     fi
-    read -r -p "Uninstall pi-elnino-ap, stop the PS5 AP, and restore backups? [y/N] " reply
+    read -r -p "Uninstall pi-elnino-ap, stop the PS5 AP, archive custom DNS/nginx files, and restore backups? [y/N] " reply
     [[ "${reply}" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }
+  fi
+
+  # Archive user customizations before removing active config directories
+  custom_archive="/var/backups/pi-elnino-ap/user-customizations-$(date +%Y%m%d-%H%M%S)"
+  if [[ -f /etc/dnsmasq.d/ps5-user.conf ]]; then
+    mkdir -p "${custom_archive}"
+    cp -a /etc/dnsmasq.d/ps5-user.conf "${custom_archive}/ps5-user.conf"
+    saved_custom="true"
+  fi
+  if [[ -d /etc/pi-elnino-ap/nginx.d ]] && [[ -n "$(find /etc/pi-elnino-ap/nginx.d -mindepth 1 -maxdepth 1 2>/dev/null)" ]]; then
+    mkdir -p "${custom_archive}/nginx.d"
+    cp -a /etc/pi-elnino-ap/nginx.d/. "${custom_archive}/nginx.d/"
+    saved_custom="true"
   fi
 
   systemctl disable --now sync-elnino.timer ps5-ap-net.service hostapd.service dnsmasq.service 2>/dev/null || true
@@ -1841,6 +1915,9 @@ cmd_uninstall() {
   rm -f /usr/local/bin/ps5-ap-net.sh /usr/local/bin/ps5-render-nft.sh \
         /usr/local/bin/sync-elnino.sh /usr/local/bin/ps5-gen-repo /usr/local/bin/ps5-ctl
   echo "Uninstalled pi-elnino-ap."
+  if [[ "${saved_custom}" == "true" ]]; then
+    echo "Archived custom DNS/nginx rules to: ${custom_archive}"
+  fi
   echo "Retained user data: ${REPO_DIR} and ${PAYLOAD_DIR:-/opt/ps5-payloads} (remove manually if desired)."
 }
 

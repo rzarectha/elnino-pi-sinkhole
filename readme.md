@@ -65,13 +65,13 @@ sudo -E COUNTRY_CODE=RO bash setup-ps5-pi.sh
 **Option B — Custom Wi-Fi name and password (8–63 bytes) without leaving the password in shell history:**
 
 ```bash
-printf 'YourStrongPass123
-' > /tmp/ap.psk && chmod 600 /tmp/ap.psk
-sudo -E COUNTRY_CODE=RO AP_SSID="PS5Jailbreak" AP_PSK_FILE=/tmp/ap.psk bash setup-ps5-pi.sh
-rm -f /tmp/ap.psk
+read -rsp 'Wi-Fi password: ' p; echo
+(umask 077; printf '%s\n' "$p" > ~/ap.psk); unset p
+sudo -E COUNTRY_CODE=RO AP_SSID="PS5Jailbreak" AP_PSK_FILE="$HOME/ap.psk" bash setup-ps5-pi.sh
+rm -f ~/ap.psk
 ```
 
-> **Re-running later:** Saved settings live in `/etc/pi-elnino-ap/`. Re-running preserves existing settings, custom DNS rules (`/etc/dnsmasq.d/ps5-user.conf`), custom nginx snippets (`/etc/pi-elnino-ap/nginx.d/*.conf`), and `/opt/ps5-payloads`. Live `sshd` ports are re-detected automatically unless `SSH_PORTS` is explicitly passed.
+> **Re-running later:** Saved settings live in `/etc/pi-elnino-ap/`. Re-running preserves existing settings, your current `elnino` checkout (no silent git updates), custom DNS rules (`/etc/dnsmasq.d/ps5-user.conf`), custom nginx snippets (`/etc/pi-elnino-ap/nginx.d/*.conf`), and `/opt/ps5-payloads`. Live `sshd` ports are re-detected automatically unless `SSH_PORTS` is explicitly passed.
 
 ### 5. Verify the status readout
 
@@ -212,9 +212,12 @@ ps5-ctl send /opt/ps5-payloads/my_payload.elf 192.168.50.20 9021
 
 ### Recommended Update Workflow
 
+After confirming your initial `elnino` commit works on the PS5, lock it with `sudo ps5-ctl pin` so neither `sync` nor `autosync` can overwrite it without `--force` or `unpin`.
+
 ```bash
-sudo ps5-ctl check          # Inspect upstream commits
-sudo ps5-ctl sync           # Pull, validate REQUIRED_FILES, check for unhandled URLs
+sudo ps5-ctl pin            # Lock current known-good commit after testing on PS5
+sudo ps5-ctl check          # Inspect upstream commits when ready to update
+sudo ps5-ctl sync --force   # Clear pin, pull, validate REQUIRED_FILES, check URLs
 sudo ps5-ctl rollback       # Instant revert + auto-pin if a commit misbehaves
 ```
 
@@ -255,4 +258,4 @@ Pass before `bash setup-ps5-pi.sh` (always with `sudo -E`):
      ps5-ctl send "$(ls -1 /opt/elnino/payloads/pldmgr_*.elf | head -n1)"
      ```
   2. Check `sudo ps5-ctl status` for any `WARN unhandled URL` lines and add an extra `sub_filter` snippet under `/etc/pi-elnino-ap/nginx.d/custom-rewrite.conf`.
-* **Uninstall cleanly:** Run `sudo ps5-ctl uninstall` (or `sudo ps5-ctl uninstall --yes` non-interactively). Created files (including `/etc/hostapd/hostapd.conf` containing the Wi-Fi passphrase) are deleted, pre-existing backups are restored, only our managed `dhcpcd.conf` block is stripped, and `/opt/elnino` + `/opt/ps5-payloads` are retained unless removed manually.
+* **Uninstall cleanly:** Run `sudo ps5-ctl uninstall` (or `sudo ps5-ctl uninstall --yes` non-interactively). Created files (including `/etc/hostapd/hostapd.conf` containing the Wi-Fi passphrase) are deleted, custom DNS/nginx files (`ps5-user.conf`, `nginx.d/`) are archived under `/var/backups/pi-elnino-ap/user-customizations-*`, pre-existing backups are restored, only our managed `dhcpcd.conf` block is stripped, and `/opt/elnino` + `/opt/ps5-payloads` are retained unless removed manually.
