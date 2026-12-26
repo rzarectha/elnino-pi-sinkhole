@@ -12,7 +12,7 @@ jobs:
   shellcheck-and-unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Syntax check & ShellCheck outer script
         shell: bash
@@ -122,7 +122,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends nftables dnsmasq-base nginx git
 
           WORK="$(mktemp -d)"
-          trap 'rm -rf "${WORK}"' EXIT
+          trap 'sudo rm -rf "${WORK}"' EXIT
 
           python3 - "${WORK}" <<'PY'
           import pathlib, re, sys
@@ -256,27 +256,32 @@ jobs:
           sudo git config --global --add safe.directory "${WORK}/origin.git"
           git config --global --add safe.directory "${WORK}/live"
 
+          # Helper passes env explicitly (Ubuntu 26.04 sudo-rs ignores -E)
+          run_root() {
+            sudo env               PS5_CONFIG_ENV="${PS5_CONFIG_ENV}"               PS5_PIN_FILE="${PS5_PIN_FILE}"               PS5_PREV_FILE="${PS5_PREV_FILE}"               "$@"
+          }
+
           # Sync advances v1 -> v2
-          sudo -E "${WORK}/sync-elnino.sh"
+          run_root "${WORK}/sync-elnino.sh"
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA2}" ]]
 
           # Reject unknown flags (L7 regression)
-          if sudo -E "${WORK}/sync-elnino.sh" --froce 2>/dev/null; then
+          if run_root "${WORK}/sync-elnino.sh" --froce 2>/dev/null; then
             echo "FAIL: unknown flag accepted" >&2
             exit 1
           fi
 
-          # Pin by tag via sudo ps5-ctl reverts to v1 and blocks normal sync
-          sudo -E "${WORK}/ps5-ctl" pin v1.0
+          # Pin by tag via ps5-ctl reverts to v1 and blocks normal sync
+          run_root "${WORK}/ps5-ctl" pin v1.0
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
-          sudo -E "${WORK}/sync-elnino.sh"
+          run_root "${WORK}/sync-elnino.sh"
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
 
           # Failed force sync (missing required file) must preserve existing pin
           git -C "${WORK}/seed" rm -q elfldr.elf
           git -C "${WORK}/seed" commit -m "broken" >/dev/null
           git -C "${WORK}/seed" push origin main >/dev/null 2>&1
-          if sudo -E "${WORK}/sync-elnino.sh" --force 2>/dev/null; then
+          if run_root "${WORK}/sync-elnino.sh" --force 2>/dev/null; then
             echo "FAIL: force sync accepted commit missing elfldr.elf" >&2
             exit 1
           fi
@@ -286,15 +291,15 @@ jobs:
           # Restore valid v2 on origin, then force sync clears pin and updates to v2
           git -C "${WORK}/seed" reset --hard "${SHA2}" >/dev/null
           git -C "${WORK}/seed" push --force origin main >/dev/null 2>&1
-          sudo -E "${WORK}/sync-elnino.sh" --force
+          run_root "${WORK}/sync-elnino.sh" --force
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA2}" ]]
           [[ ! -e "${PS5_PIN_FILE}" ]]
 
           # Rollback reverts to v1 and auto-pins; second rollback must fail
-          sudo -E "${WORK}/ps5-ctl" rollback
+          run_root "${WORK}/ps5-ctl" rollback
           [[ "$(git -C "${WORK}/live" rev-parse HEAD)" == "${SHA1}" ]]
           [[ -s "${PS5_PIN_FILE}" ]]
-          if sudo -E "${WORK}/ps5-ctl" rollback 2>/dev/null; then
+          if run_root "${WORK}/ps5-ctl" rollback 2>/dev/null; then
             echo "FAIL: double rollback succeeded" >&2
             exit 1
           fi
