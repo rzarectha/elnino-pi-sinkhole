@@ -217,8 +217,11 @@ After confirming your initial `elnino` commit works on the PS5, lock it with `su
 ```bash
 sudo ps5-ctl pin            # Lock current known-good commit after testing on PS5
 sudo ps5-ctl check          # Inspect upstream commits when ready to update
-sudo ps5-ctl sync --force   # Clear pin, pull, validate REQUIRED_FILES, check URLs
-sudo ps5-ctl rollback       # Instant revert + auto-pin if a commit misbehaves
+sudo ps5-ctl sync --force   # Pull & validate REQUIRED_FILES (pin stays intact if sync fails)
+# Test the new commit on the PS5, then lock it again:
+sudo ps5-ctl pin            # Re-pin once verified working
+# Or if the new commit misbehaves:
+sudo ps5-ctl rollback       # Instant revert + auto-pin
 ```
 
 ---

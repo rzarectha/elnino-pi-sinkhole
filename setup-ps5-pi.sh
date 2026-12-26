@@ -6,7 +6,7 @@ set -Eeuo pipefail
 main() {
 
 # ==============================================================================
-# pi-elnino-ap (v4.1) — Raspberry Pi 4 Isolated PS5 Exploit Host & AP Setup
+# pi-elnino-ap (v4.2) — Raspberry Pi 4 Isolated PS5 Exploit Host & AP Setup
 #
 # AI Generation Notice:
 # This script and its generated configs/helpers were generated with AI assistance
@@ -28,7 +28,12 @@ warn() { echo "WARN: $*" >&2; }
 # shellcheck disable=SC2317
 on_error() {
   local rc="$1" line="$2"
-  [[ "${ERR_REPORTED}" == "true" ]] && return 0
+  if (( BASH_SUBSHELL > 0 )); then
+    return 0
+  fi
+  if [[ "${ERR_REPORTED}" == "true" ]]; then
+    return 0
+  fi
   ERR_REPORTED="true"
   echo "" >&2
   echo "==================================================================" >&2
@@ -79,6 +84,8 @@ SAVED_AP_CIDR=""
 SAVED_AP_IFACE=""
 SAVED_WAN_MODE=""
 SAVED_SSH_PORTS=""
+SAVED_REPO_URL=""
+SAVED_REPO_BRANCH=""
 IS_FRESH_INSTALL="true"
 if [[ -f "${CONFIG_DIR}/config.env" ]]; then
   IS_FRESH_INSTALL="false"
@@ -87,6 +94,8 @@ if [[ -f "${CONFIG_DIR}/config.env" ]]; then
   SAVED_AP_CIDR="${AP_CIDR:-}"
   SAVED_AP_IFACE="${AP_IFACE:-}"
   SAVED_SSH_PORTS="${SSH_PORTS:-${SSH_PORT:-}}"
+  SAVED_REPO_URL="${REPO_URL:-}"
+  SAVED_REPO_BRANCH="${REPO_BRANCH:-}"
 fi
 if [[ -f "${CONFIG_DIR}/psk.env" ]]; then
   # shellcheck source=/dev/null
@@ -1088,11 +1097,6 @@ elif (( $# == 1 )); then
   esac
 fi
 
-if [[ "${FORCE}" == "true" && -s "${PIN_FILE}" ]]; then
-  echo "Force sync: clearing pin ($(cat "${PIN_FILE}"))"
-  rm -f "${PIN_FILE}"
-fi
-
 if [[ -s "${PIN_FILE}" && "${FORCE}" != "true" ]]; then
   echo "Sync skipped: pinned to $(cat "${PIN_FILE}") (run 'ps5-ctl unpin' or 'ps5-ctl sync --force')"
   exit 0
@@ -1130,6 +1134,12 @@ for required in "${req_files[@]}"; do
     exit 1
   fi
 done
+
+# Clear pin only after fetch and REQUIRED_FILES validation succeed
+if [[ "${FORCE}" == "true" && -s "${PIN_FILE}" ]]; then
+  echo "Force sync: clearing pin ($(cat "${PIN_FILE}"))"
+  rm -f "${PIN_FILE}"
+fi
 
 if [[ "${OLD_HEAD}" == "${NEW_HEAD}" ]]; then
   for required in "${req_files[@]}"; do
@@ -1198,6 +1208,9 @@ CURRENT_STEP="clone or verify elnino repository"
     trap - EXIT
   else
     git -C "${REPO_DIR}" remote set-url origin "${REPO_URL}"
+    if [[ -n "${SAVED_REPO_URL}" && ( "${REPO_URL}" != "${SAVED_REPO_URL}" || "${REPO_BRANCH}" != "${SAVED_REPO_BRANCH}" ) ]]; then
+      warn "REPO_URL or REPO_BRANCH changed (${SAVED_REPO_URL} [${SAVED_REPO_BRANCH}] -> ${REPO_URL} [${REPO_BRANCH}]); run 'sudo ps5-ctl sync --force' to switch the served files."
+    fi
     read -r -a req_files <<< "${REQUIRED_FILES}"
     for required in "${req_files[@]}"; do
       if [[ ! -f "${REPO_DIR}/${required}" ]]; then
@@ -1254,7 +1267,7 @@ payload_dir, ap_ip = sys.argv[1], sys.argv[2]
 if os.path.islink(payload_dir) or not os.path.isdir(payload_dir):
     sys.exit(f"ERROR: Payload directory must be a real directory (not a symlink): {payload_dir}")
 
-open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 items = []
 seen_ids = set()
 
@@ -1269,14 +1282,15 @@ for fname in sorted(os.listdir(payload_dir)):
     try:
         fd = os.open(fpath, open_flags)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOENT, errno.EACCES):
-            print(f"Skipping unreadable or symlinked entry: {fname}")
+        if exc.errno in (errno.ELOOP, errno.ENOENT, errno.EACCES, errno.ENXIO):
+            print(f"Skipping unreadable, special, or symlinked entry: {fname}")
             continue
         raise
 
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
+            print(f"Skipping non-regular file: {fname}")
             continue
 
         stem = os.path.splitext(fname)[0]
