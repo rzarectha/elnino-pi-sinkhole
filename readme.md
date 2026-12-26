@@ -1,26 +1,27 @@
 # elnino-pi-sinkhole
 
-Turn a Raspberry Pi 4 into a dedicated, **air-gapped Wi-Fi Access Point** that self-hosts [`BreadJS/elnino`](https://github.com/BreadJS/elnino) for PS5, intercepts the PS5 User's Guide, blocks Sony update/telemetry domains at the DNS and firewall layers, hosts your own offline Payload Manager repository, and lets you push `.elf` payloads straight from the Pi.
+Turn a **dedicated** Raspberry Pi 4 into an **air-gapped Wi-Fi Access Point** that self-hosts [`BreadJS/elnino`](https://github.com/BreadJS/elnino) for PS5, intercepts the PS5 User's Guide, blocks Sony update/telemetry domains at the DNS and firewall layers, serves a built-in offline Payload Manager repository (`/opt/ps5-payloads`), and pushes `.elf`/`.bin` payloads directly from the Pi.
 
-> **Disclaimer:** This script modifies system networking, firewall (`nftables`), DNS (`dnsmasq`), Wi-Fi AP (`hostapd`), and web server (`nginx`) configurations. Review `setup-ps5-pi.sh` before running it on a production machine. Tested on **Raspberry Pi 4** running **Raspberry Pi OS Lite (Debian Trixie)**.
+> **AI Generation & Safety Notice:** This script and its generated configs/helpers were generated with AI assistance (Gemini) and modify system networking, firewall (`nftables`), DNS (`dnsmasq`), Wi-Fi AP (`hostapd`), and web server (`nginx`) configurations. Review `setup-ps5-pi.sh` before running. Designed for a **dedicated** Raspberry Pi 4 (`nftables` flushes the ruleset to guarantee deterministic air-gap isolation — do not run alongside Docker, Pi-hole, UFW, or fail2ban).
 
 ---
 
 ## How It Works
 
-* **Ethernet (`eth0`)** stays connected to your home router for SSH management and pulling exploit updates from GitHub.
-* **Wi-Fi (`wlan0`)** becomes a dedicated 2.4 GHz WPA2 Access Point exclusively for your PS5.
-* **Strict Air-Gap by Default (`WAN_MODE=off`):** IPv4 forwarding is disabled (`ip_forward=0`), `nftables` drops all forwarded traffic, and `dnsmasq` sinkholes all unmatched DNS queries to `0.0.0.0`. Your PS5 **cannot** reach Sony or the internet.
-* **Automatic Offline Hosting:** `nginx` serves `/opt/elnino` over HTTP/HTTPS, redirects `manuals.playstation.net/document/...` (PS5 User's Guide) to the exploit page, and rewrites hardcoded `raw.githubusercontent.com` payload URLs on the fly so `elfldr` loads Payload Manager locally with zero internet access.
+* **Ethernet (`eth0`)** stays connected to your home router for SSH management (including `raspberrypi.local` mDNS) and manual/optional `git` updates from GitHub.
+* **Wi-Fi (`wlan0`)** becomes a dedicated 2.4 GHz 802.11n WPA2 Access Point exclusively for your PS5.
+* **Strict Air-Gap by Default (`WAN_MODE=off`):** IPv4 forwarding is disabled (`ip_forward=0`), `nftables` drops all forwarded traffic, `hostapd` fails closed if `nftables` is not active, and `dnsmasq` sinkholes unmatched DNS queries to `0.0.0.0`.
+* **Automatic Offline Hosting & Local Payload Repo:** `nginx` serves `/opt/elnino` over HTTP/HTTPS, redirects `manuals.playstation.net/document/...` (PS5 User's Guide) to `/`, dynamically rewrites `raw.githubusercontent.com` and `*.github.io` URLs derived from `REPO_URL`/`REPO_BRANCH`, and serves `/opt/ps5-payloads` at `/my-payloads/` with a built-in `ps5-gen-repo` catalog generator.
 
 ---
 
 ## Requirements
 
-* **Hardware:** Raspberry Pi 4 (onboard Wi-Fi + Ethernet)
-* **OS:** Raspberry Pi OS Lite (Debian Bookworm or Trixie recommended)
-* **Network:** Pi connected to your router via **Ethernet cable**
-* **Access:** SSH into the Pi over its **Ethernet IP** (not Wi-Fi — the script will refuse to run over a `wlan0` SSH session to prevent locking you out)
+* **Hardware:** Dedicated Raspberry Pi 4 (onboard Wi-Fi + Ethernet)
+* **OS:** Raspberry Pi OS Lite (Debian Bookworm or Trixie recommended; `dnsmasq >= 2.87` enables `filter-AAAA`)
+* **Network:** Pi connected to your router via **Ethernet cable**.
+  * **Router subnet clash note:** The AP defaults to `192.168.50.1/24`. Many ASUS routers also use `192.168.50.0/24`. The installer detects overlaps and aborts safely — if your home LAN uses `192.168.50.x`, pass a non-overlapping subnet such as `AP_CIDR=10.77.0.1/24`.
+* **Access:** SSH into the Pi over its **Ethernet IP** (`WAN_IFACE`). If connecting via a secondary interface (e.g., Tailscale, WireGuard, USB Ethernet), pass `MGMT_IFACES="tailscale0"` so the firewall keeps your session reachable.
 
 ---
 
@@ -28,11 +29,11 @@ Turn a Raspberry Pi 4 into a dedicated, **air-gapped Wi-Fi Access Point** that s
 
 ### 1. SSH into your Pi over Ethernet
 
-Find your Pi's Ethernet IP from your router (or via `hostname -I` on a local screen) and connect with SSH / PuTTY.
+Find your Pi's Ethernet IP from your router (or `hostname -I` on a local screen) and connect via SSH.
 
 ### 2. Install `git` and clone this repository
 
-Raspberry Pi OS Lite may not have `git` pre-installed. All other dependencies (`hostapd`, `dnsmasq`, `nftables`, `nginx`, `openssl`, `iw`, `rfkill`, `dnsutils`, `curl`, `netcat-openbsd`) are installed automatically by the script.
+All other dependencies (`hostapd`, `dnsmasq`, `nftables`, `nginx`, `openssl`, `iw`, `rfkill`, `dnsutils`, `curl`, `netcat-openbsd`, `python3`) are installed automatically with non-interactive dpkg flags.
 
 ```bash
 command -v git >/dev/null || (sudo apt-get update && sudo apt-get install -y git)
@@ -41,52 +42,51 @@ git clone https://github.com/rzarectha/elnino-pi-sinkhole.git .
 chmod +x setup-ps5-pi.sh
 ```
 
-### 3. Verify your network interface names
-
-Run:
+### 3. Verify your network interface names and router subnet
 
 ```bash
 ip -br a
 ```
 
-You should see `eth0` (with an IPv4 address from your router) and `wlan0`.
-
-* If your interfaces have different names (for example `end0` instead of `eth0`), note them down and pass `WAN_IFACE=...` / `AP_IFACE=...` in Step 4.
+Confirm `eth0` has an IPv4 address outside `192.168.50.0/24` (if it is in `192.168.50.x`, pass `AP_CIDR=10.77.0.1/24` in Step 4). If your interfaces use different names (e.g., `end0`), pass `WAN_IFACE=...` / `AP_IFACE=...`.
 
 ### 4. Run the installer
 
-Set `COUNTRY_CODE` to your 2-letter uppercase ISO country code (e.g., `US`, `GB`, `DE`, `RO`) so Wi-Fi regulatory channels work properly. **Keep `-E`** so `sudo` preserves your environment variables and SSH anti-lockout check.
+Set `COUNTRY_CODE` to your 2-letter uppercase ISO country code (e.g., `RO`, `US`, `GB`, `DE`). **Keep `-E`** so `sudo` preserves your environment variables and SSH anti-lockout check.
 
-**Option A — Default SSID (`PS5-Host`) with an auto-generated WPA2 password:**
+**Option A — Default SSID (`PS5-Host`) with an auto-generated 16-character WPA2 password:**
 
 ```bash
 sudo -E COUNTRY_CODE=RO bash setup-ps5-pi.sh
 ```
 
-*(The generated password is printed at the end; you can view it anytime with `sudo ps5-ctl show-psk`.)*
+*(The generated password prints at the end; view it anytime with `sudo ps5-ctl show-psk`.)*
 
-**Option B — Custom Wi-Fi name and password (8–63 characters):**
+**Option B — Custom Wi-Fi name and password (8–63 bytes) without leaving the password in shell history:**
 
 ```bash
-sudo -E COUNTRY_CODE=RO AP_SSID="PS5Jailbreak" AP_PSK="YourStrongPass123" bash setup-ps5-pi.sh
+printf 'YourStrongPass123
+' > /tmp/ap.psk && chmod 600 /tmp/ap.psk
+sudo -E COUNTRY_CODE=RO AP_SSID="PS5Jailbreak" AP_PSK_FILE=/tmp/ap.psk bash setup-ps5-pi.sh
+rm -f /tmp/ap.psk
 ```
 
-> **Re-running later:** Saved settings are stored in `/etc/pi-elnino-ap/`. Re-running the script preserves existing settings and only changes the variables you explicitly pass.
+> **Re-running later:** Saved settings live in `/etc/pi-elnino-ap/`. Re-running preserves existing settings, custom DNS rules (`/etc/dnsmasq.d/ps5-user.conf`), custom nginx snippets (`/etc/pi-elnino-ap/nginx.d/*.conf`), and `/opt/ps5-payloads`. Live `sshd` ports are re-detected automatically unless `SSH_PORTS` is explicitly passed.
 
 ### 5. Verify the status readout
 
-At the end of the install, the script automatically runs `ps5-ctl status`. Confirm every check passes:
+The installer waits up to 15 seconds for services to settle and runs `ps5-ctl status`. Confirm every check passes:
 
 * **Mode:** `AIR-GAPPED (verified live: ip_forward=0, forward=drop)`
-* **Services:** `ps5-ap-net`, `nftables`, `hostapd`, `dnsmasq`, and `nginx` are all `active`
+* **Services:** `ps5-ap-net`, `nftables`, `hostapd`, `dnsmasq`, `nginx` all `active`
 * **Probes:**
-  * `DNS sinkhole (update)` → `0.0.0.0`
+  * `Wi-Fi interface mode` → `AP`
+  * `DNS sinkhole (A)` → `0.0.0.0`, `DNS sinkhole (TXT)` → `empty`
   * `DNS air-gap catch-all` → `0.0.0.0`
-  * `DNS spoof (manuals)` → `192.168.50.1`
-  * `User Guide HTTPS 302` → `302`
+  * `DNS spoof (manuals)` → `<AP_IP>` and `User Guide HTTPS 302` → `302`
   * `HTTPS /`, `HTTP /index.html`, `HTTP /elfldr.elf` → `200`
 
-*(Optional: reboot the Pi once with `sudo reboot`, SSH back in, and run `sudo ps5-ctl status` to verify everything starts cleanly on a cold boot.)*
+*(Reboot once with `sudo reboot`, reconnect over Ethernet SSH, and run `sudo ps5-ctl status` to confirm cold-boot startup.)*
 
 ---
 
@@ -97,307 +97,162 @@ At the end of the install, the script automatically runs `ps5-ctl status`. Confi
 1. On the PS5, go to **Settings → Network → Settings → Set Up Internet Connection**.
 2. Select your AP (`PS5-Host` or your custom `AP_SSID`) and enter your WPA2 password.
 3. Leave IP Address and DNS settings on **Automatic**.
-4. **Don't see the Wi-Fi network on the PS5 (even though your phone sees it)?**
-   * The Pi broadcasts on **2.4 GHz (channel 6)**. In the *Set Up Internet Connection* screen, press the **Options** button on your DualSense → **Wi-Fi Frequency Bands** → select **Automatic** (or **2.4 GHz**), then rescan.
-   * If your 2.4 GHz spectrum is crowded, scroll to **Set Up Manually → Use Wi-Fi → Enter Manually** and type the SSID and password (`WPA-PSK/WPA2-PSK`).
-5. When the PS5 tests the connection, **"Obtain IP Address" will succeed** and **"Internet Connection" will say Failed**.
-   * **This is expected and confirms the air-gap is working.** Do not disable air-gap mode to "fix" this.
+4. **PS5 doesn't list the network?** Press **Options** on your DualSense → **Wi-Fi Frequency Bands** → select **Automatic** or **2.4 GHz**, then rescan (or use **Set Up Manually → Use Wi-Fi → Enter Manually** with `WPA-PSK/WPA2-PSK`).
+5. **"Obtain IP Address" succeeds** and **"Internet Connection" says Failed** — this confirms the air-gap is active.
 
 ### 2. Pin the PS5's static IP on the Pi
-
-Back in your Pi SSH session, lock the PS5's MAC address to a permanent IP so `ps5-ctl send` and SSH tunnels can always reach it at the same address:
 
 ```bash
 sudo ps5-ctl lease auto
 ```
 
-*(To choose a specific IP like `192.168.50.20`: `sudo ps5-ctl lease auto 192.168.50.20`)*
+*(To pin a specific IP such as `192.168.50.20`: `sudo ps5-ctl lease auto 192.168.50.20`, then toggle Wi-Fi off/on on the PS5 if it already held another IP.)*
 
 ### 3. Trigger the exploit via User's Guide
 
-1. On the PS5, go to **Settings → User's Guide, Health and Safety, and Other Information → User's Guide**.
-2. The Pi automatically redirects the User's Guide to your local `elnino` host (`192.168.50.1`).
-3. Wait for the chain to complete — once `elfldr` loads, it automatically fetches Payload Manager from your Pi over local HTTP.
-
-> **Note about Payload Manager in Air-Gap mode:** Because the PS5 has no internet access, Payload Manager's default online catalog (`itsplk.github.io`) will show as unreachable — this is normal. Use the **Local Payload Repository** guide below or `ps5-ctl send` to load your payloads offline.
+1. On the PS5, open **Settings → User's Guide, Health and Safety, and Other Information → User's Guide**.
+2. The Pi redirects the User's Guide to your local `elnino` host (`<AP_IP>`).
+3. Once `elfldr` loads, it fetches Payload Manager locally from the Pi over HTTP with zero internet access.
 
 ---
 
-## Hosting a Local Payload Repository (for Payload Manager)
+## Built-In Local Payload Repository (for Payload Manager)
 
-Payload Manager (`pldmgr`) natively supports **Custom Payload Repositories** over plain HTTP. You can store your `.elf` and `.bin` payloads in `/opt/ps5-payloads` on the Pi (separate from `/opt/elnino` so git syncs never touch them), serve them via `nginx`, and auto-generate a verified `catalog.json`.
+The installer creates `/opt/ps5-payloads` (owned by your SSH user), exposes it at `http://<AP_IP>/my-payloads/`, and installs `/usr/local/bin/ps5-gen-repo` (`ps5-ctl gen-repo`). Both survive installer re-runs and git syncs.
 
-### 1. Create the payload directory on the Pi
+### 1. Copy `.elf` / `.bin` payloads from your PC to the Pi
 
-```bash
-sudo mkdir -p /opt/ps5-payloads
-sudo chown "$USER:$USER" /opt/ps5-payloads
-sudo chmod 755 /opt/ps5-payloads
-```
+Replace `<pi_user>@<pi_eth0_ip>` with your Pi's username and Ethernet IP:
 
-### 2. Add `/my-payloads/` to `nginx`
-
-Update `/etc/nginx/sites-available/elnino` to expose `/opt/ps5-payloads/` (replace `192.168.50.1` if you customized `AP_CIDR`):
-
-```bash
-sudo tee /etc/nginx/sites-available/elnino >/dev/null <<'EOF'
-server {
-    listen 80 default_server;
-    listen 443 ssl default_server;
-    server_name _;
-
-    ssl_certificate /etc/nginx/certs/ps5.crt;
-    ssl_certificate_key /etc/nginx/certs/ps5.key;
-
-    root /opt/elnino;
-    index index.html;
-
-    access_log /var/log/nginx/elnino-access.log;
-    error_log  /var/log/nginx/elnino-error.log warn;
-
-    gzip off;
-    add_header Cache-Control "no-store, no-cache, must-revalidate" always;
-
-    # Rewrite hardcoded raw GitHub payload URLs to local HTTP for air-gapped elfldr
-    sub_filter_types text/javascript application/javascript;
-    sub_filter_once off;
-    sub_filter 'https://raw.githubusercontent.com/BreadJS/elnino/main/' 'http://192.168.50.1/';
-
-    location ~ /\. {
-        deny all;
-    }
-
-    location /my-payloads/ {
-        alias /opt/ps5-payloads/;
-        autoindex on;
-    }
-
-    location ^~ /document/ {
-        return 302 $scheme://$host/;
-    }
-
-    location / {
-        try_files $uri $uri/ =404;
-    }
-}
-EOF
-
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-### 3. Install the `ps5-gen-repo` catalog generator
-
-This script scans `/opt/ps5-payloads` for `.elf` and `.bin` files, sets readable permissions for `nginx`, calculates SHA-256 checksums, and writes `/opt/ps5-payloads/catalog.json`:
-
-```bash
-sudo tee /usr/local/bin/ps5-gen-repo >/dev/null <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-source /etc/pi-elnino-ap/config.env
-
-PAYLOAD_DIR="/opt/ps5-payloads"
-mkdir -p "${PAYLOAD_DIR}"
-
-python3 - "${PAYLOAD_DIR}" "${AP_IP}" <<'PY'
-import datetime, hashlib, json, os, re, sys, urllib.parse
-
-payload_dir, ap_ip = sys.argv[1], sys.argv[2]
-items = []
-seen_ids = set()
-
-for fname in sorted(os.listdir(payload_dir)):
-    fpath = os.path.join(payload_dir, fname)
-    if not os.path.isfile(fpath) or not fname.lower().endswith((".elf", ".bin")):
-        continue
-
-    try:
-        os.chmod(fpath, 0o644)
-    except PermissionError:
-        pass
-
-    stem = os.path.splitext(fname)[0]
-    slug = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-") or "payload"
-    if slug == "pldmgr":
-        print(f"Skipping {fname} (Payload Manager rejects self-entries in custom repos)")
-        continue
-    base_slug = slug
-    i = 2
-    while slug in seen_ids:
-        slug = f"{base_slug}-{i}"
-        i += 1
-    seen_ids.add(slug)
-
-    h = hashlib.sha256()
-    with open(fpath, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-
-    st = os.stat(fpath)
-    mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
-    size_kb = st.st_size / 1024.0
-
-    items.append({
-        "id": slug,
-        "name": stem,
-        "filename": fname,
-        "url": f"http://{ap_ip}/my-payloads/{urllib.parse.quote(fname)}",
-        "version": "1.0",
-        "last_update": mtime,
-        "checksum": h.hexdigest(),
-        "category": "Pi Local",
-        "description": f"Local Pi payload ({size_kb:.1f} KB)",
-    })
-
-catalog = {"name": "Pi Local Payloads", "payloads": items}
-out_path = os.path.join(payload_dir, "catalog.json")
-tmp_path = out_path + ".tmp"
-with open(tmp_path, "w", encoding="utf-8") as f:
-    json.dump(catalog, f, indent=2)
-    f.write("\n")
-os.chmod(tmp_path, 0o644)
-os.replace(tmp_path, out_path)
-print(f"Wrote {out_path} with {len(items)} payload(s).")
-PY
-EOF
-sudo chmod 755 /usr/local/bin/ps5-gen-repo
-```
-
-### 4. Copy your payloads from your PC to the Pi
-
-Replace `<pi_user>@<pi_eth0_ip>` with your Pi's username and Ethernet IP (for example `pi@192.168.1.253`).
-
-**From Windows PowerShell** *(Note: PowerShell does not expand `*` wildcards inside quotes for `scp.exe`, so use `Get-ChildItem`)*:
+**Windows PowerShell:**
 
 ```powershell
 # Single folder (.elf files)
 scp (Get-ChildItem "C:\path\to\your\payloads\*.elf").FullName <pi_user>@<pi_eth0_ip>:/opt/ps5-payloads/
 
-# Or recursively grab both .elf and .bin files from subfolders
+# Recursive (.elf and .bin)
 scp (Get-ChildItem "C:\path\to\your\payloads" -Include *.elf,*.bin -Recurse).FullName <pi_user>@<pi_eth0_ip>:/opt/ps5-payloads/
 ```
 
-**From Linux / macOS:**
+**Linux / macOS:**
 
 ```bash
 scp /path/to/your/payloads/*.{elf,bin} <pi_user>@<pi_eth0_ip>:/opt/ps5-payloads/
 ```
 
-*(You can also drag-and-drop files into `/opt/ps5-payloads` using WinSCP or FileZilla over SFTP.)*
-
-Then back in **SSH on the Pi**, generate the catalog and verify it:
+### 2. Rebuild `catalog.json` on the Pi
 
 ```bash
-ps5-gen-repo
+ps5-ctl gen-repo
 curl -s http://192.168.50.1/my-payloads/catalog.json
 ```
 
-### 5. Add the Pi repository in Payload Manager (one-time)
+### 3. Add the repository in Payload Manager (one-time)
 
-1. Open Payload Manager on your PS5 (`http://127.0.0.1:8084` — opens automatically after ElNino finishes).
-2. In Payload Manager's repository settings, add a **Custom Repository** with this URL:
+Open Payload Manager (`http://127.0.0.1:8084` on the PS5) and add a **Custom Repository**:
 
-   ```text
-   http://192.168.50.1/my-payloads/catalog.json
-   ```
-3. Your payloads will appear under **Pi Local Payloads**. Install them to PS5 storage and add any startup payloads to the **Autoload** tab so they run automatically after every jailbreak.
+```text
+http://192.168.50.1/my-payloads/catalog.json
+```
 
-> **Updating payloads later:** Drop new/updated `.elf` files into `/opt/ps5-payloads`, run `ps5-gen-repo` on the Pi, and refresh the catalog in Payload Manager.
+*(Replace `192.168.50.1` if you changed `AP_CIDR`.)*
 
-### Bonus: Control Payload Manager from Your PC Browser (No DualSense Typing)
+### Bonus: Control Payload Manager from Your PC Browser
 
-Because Payload Manager runs a web UI on the PS5 at port `8084`, you can tunnel straight to it through your Pi over SSH without breaking the air-gap. Replace `192.168.50.20` with your pinned PS5 IP and `<pi_user>@<pi_eth0_ip>` with your Pi's Ethernet SSH address:
+Tunnel to Payload Manager over Ethernet SSH without breaking the air-gap (replace `192.168.50.20` with your pinned PS5 IP):
 
 ```powershell
 ssh -L 8084:192.168.50.20:8084 <pi_user>@<pi_eth0_ip>
 ```
 
-Keep that terminal open and visit **`http://127.0.0.1:8084`** in your PC browser to paste the custom repo URL, upload `.elf` files directly, or configure Autoload with a keyboard and mouse.
+Open **`http://127.0.0.1:8084`** in your PC browser to configure repositories and Autoload with keyboard and mouse.
 
 ---
 
-## Sending Payloads Directly from the Pi (`ps5-ctl send`)
+## Sending Payloads Directly (`ps5-ctl send`)
 
-If you'd rather push a one-off `.elf` or `.bin` payload directly to `elfldr` on port `9021` from the Pi's terminal:
+Push a single `.elf`/`.bin` directly to PS5 `elfldr` (default port `9021`):
 
 ```bash
-# Auto-uses your pinned PS5 IP (or sole active lease) on default port 9021
 ps5-ctl send /opt/ps5-payloads/my_payload.elf
-
-# Custom port (auto-resolves PS5 IP)
 ps5-ctl send /opt/ps5-payloads/my_payload.elf 9020
-
-# Explicit IP and port
 ps5-ctl send /opt/ps5-payloads/my_payload.elf 192.168.50.20 9021
 ```
 
 ---
 
-## Managing the Host (`ps5-ctl`)
+## Customizing DNS & Nginx (Preserved Across Re-Runs)
 
-All day-to-day tasks are handled by `/usr/local/bin/ps5-ctl`:
+* **Custom DNS rules:** Edit `/etc/dnsmasq.d/ps5-user.conf` (add both `local=/domain/` and `address=/domain/0.0.0.0` so non-A queries are also blocked in WAN mode), then run `sudo ps5-ctl blocklist-reload`.
+* **Custom `nginx` rules:** Drop `.conf` files into `/etc/pi-elnino-ap/nginx.d/`, then run `sudo nginx -t && sudo systemctl reload nginx`.
+
+---
+
+## Managing the Host (`ps5-ctl`)
 
 | Command | Description |
 | --- | --- |
-| `sudo ps5-ctl status` | Full live check of firewall mode, services, DNS/HTTP probes, repo state, and leases |
-| `sudo ps5-ctl show-psk` | Print the configured Wi-Fi SSID and WPA2 passphrase |
-| `sudo ps5-ctl lease auto [IP]` | Pin the connected PS5 to a permanent DHCP lease |
-| `sudo ps5-ctl lease set <MAC> <IP>` | Manually pin a MAC address to an IP in the AP subnet |
-| `sudo ps5-ctl lease show \| clear` | View or remove the pinned static lease |
-| `ps5-ctl send <file> [ip] [port]` | Push an `.elf`/`.bin` payload from the Pi to PS5 `elfldr` (default port `9021`) |
-| `sudo ps5-ctl check` | Dry-run check for new upstream commits in `BreadJS/elnino` |
-| `sudo ps5-ctl sync [--force]` | Pull upstream updates (validates `REQUIRED_FILES` before applying; `--force` clears pin) |
-| `sudo ps5-ctl pin [current\|<sha\|tag>]` | Lock a known-good commit or tag so sync won't overwrite it |
+| `sudo ps5-ctl status` | Verify live firewall mode, AP mode, services, DNS A/TXT/catch-all, HTTP/HTTPS probes, unhandled URLs, and leases (exits non-zero on failure) |
+| `sudo ps5-ctl show-psk` | Print configured Wi-Fi SSID and WPA2 passphrase |
+| `sudo ps5-ctl lease auto [IP]` | Pin sole active PS5 client to a static DHCP lease |
+| `sudo ps5-ctl lease set <MAC> <IP>` | Pin a MAC address to a static IP inside `AP_CIDR` |
+| `sudo ps5-ctl lease show \| clear` | View or remove the static lease |
+| `ps5-ctl send <file> [ip] [port]` | Stream an `.elf`/`.bin` payload to PS5 `elfldr` (default port `9021`) |
+| `ps5-ctl gen-repo` | Rebuild `/opt/ps5-payloads/catalog.json` with SHA-256 checksums |
+| `sudo ps5-ctl check` | Dry-run check for upstream commits |
+| `sudo ps5-ctl sync [--force]` | Fetch & validate `REQUIRED_FILES` (`--force` clears pin) |
+| `sudo ps5-ctl pin [current\|<sha\|tag>]` | Lock a known-good commit or tag |
 | `sudo ps5-ctl unpin` | Unlock branch tracking |
-| `sudo ps5-ctl rollback` | Revert to the previous commit and auto-pin it |
-| `sudo ps5-ctl autosync <on\|off>` | Enable/disable the periodic 4-hour git sync timer (**off** by default for safety) |
-| `sudo ps5-ctl wan <off\|on>` | Toggle strict **Air-Gap** (`off`, recommended) vs. **Filtered-WAN** (`on`) |
-| `sudo ps5-ctl blocklist-reload` | Validate `/etc/dnsmasq.d` and restart `dnsmasq` after editing blocklists |
-| `ps5-ctl logs <dns\|ap\|sync\|web>` | Tail live `dnsmasq`, `hostapd`, `sync-elnino`, or `nginx` access logs |
-| `sudo ps5-ctl uninstall` | Remove all managed services/configs, release `wlan0`, and restore original backups |
+| `sudo ps5-ctl rollback` | Revert to prior commit and auto-pin |
+| `sudo ps5-ctl autosync <on\|off>` | Enable/disable periodic git sync timer (**off** by default) |
+| `sudo ps5-ctl wan <off\|on>` | Toggle strict **Air-Gap** (`off`) vs. best-effort **Filtered-WAN** (`on`) |
+| `sudo ps5-ctl blocklist-reload` | Validate `/etc/dnsmasq.d` and restart `dnsmasq` |
+| `ps5-ctl logs <dns\|ap\|sync\|web>` | View live or recent service logs |
+| `sudo ps5-ctl uninstall [--yes]` | Stop AP, delete created configs/PSK, restore original backups, release `wlan0` |
 
 ### Recommended Update Workflow
 
-Auto-sync is **disabled by default** so an experimental upstream commit can't silently break a working setup. When you want to update:
-
 ```bash
-sudo ps5-ctl check          # See what changed upstream
-sudo ps5-ctl sync           # Pull and validate
-# If the new commit has issues:
-sudo ps5-ctl rollback       # Instant revert + auto-pin
+sudo ps5-ctl check          # Inspect upstream commits
+sudo ps5-ctl sync           # Pull, validate REQUIRED_FILES, check for unhandled URLs
+sudo ps5-ctl rollback       # Instant revert + auto-pin if a commit misbehaves
 ```
 
 ---
 
 ## Configuration Overrides (Environment Variables)
 
-Pass any of these before `bash setup-ps5-pi.sh` (always with `sudo -E`):
+Pass before `bash setup-ps5-pi.sh` (always with `sudo -E`):
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `COUNTRY_CODE` | *(required on first run)* | 2-letter uppercase ISO code (e.g., `RO`, `US`, `DE`) |
-| `AP_SSID` | `PS5-Host` | Wi-Fi network name (1–32 bytes) |
-| `AP_PSK` | *(auto-generated 16 chars)* | WPA2 passphrase (8–63 bytes) |
-| `AP_CHANNEL` | `6` | 2.4 GHz channel `1–13` (`1–11` for `US`/`CA`) |
-| `AP_CIDR` | `192.168.50.1/24` | AP static IP and subnet (`/8`–`/30`) |
-| `DHCP_START` / `DHCP_END` | `.10` – `.50` | Auto-derived from `AP_CIDR` if omitted |
+| `COUNTRY_CODE` | *(required on first run)* | 2-letter uppercase ISO code (`RO`, `US`, `GB`, `DE`) |
+| `AP_SSID` | `PS5-Host` | Wi-Fi SSID (1–32 bytes) |
+| `AP_PSK` / `AP_PSK_FILE` | *(auto-generated 16 chars)* | WPA2 passphrase (8–63 bytes); `AP_PSK_FILE` avoids shell history |
+| `AP_CHANNEL` | `6` | 2.4 GHz channel `1–13` (`1–11` enforced for `US`/`CA`) |
+| `AP_CIDR` | `192.168.50.1/24` | AP static IP/subnet (`/8`–`/30`); must not overlap home LAN |
+| `DHCP_START` / `DHCP_END` | `.10` – `.50` | Set both or leave both unset to auto-derive from `AP_CIDR` |
 | `AP_IFACE` / `WAN_IFACE` | `wlan0` / `eth0` | Wi-Fi AP interface and Ethernet uplink interface |
-| `SSH_PORT` | *(auto-detected / `22`)* | Port allowed inbound on `WAN_IFACE` |
-| `WAN_MODE` | `off` | `off` = strict air-gap (recommended); `on` = filtered NAT with RFC1918/DoT/DoH blocks |
+| `MGMT_IFACES` | *(empty)* | Optional space-separated extra SSH interfaces (e.g. `tailscale0 wg0`) |
+| `SSH_PORTS` / `SSH_PORT` | *(live `sshd` ports / `22`)* | Space/comma-separated inbound SSH ports allowed in `nftables` |
+| `WAN_MODE` | `off` | `off` = strict air-gap (recommended); `on` = best-effort filtered NAT (cannot block direct-IP or unlisted DoH) |
 | `ENABLE_MANUALS_SPOOF` | `true` | Spoof `manuals.playstation.net` for PS5 User's Guide |
-| `DNS_LOG_QUERIES` | `false` | Log all DNS queries to `journalctl -u dnsmasq` |
-| `AUTO_SYNC` | `false` | Enable automatic periodic git sync timer |
-| `SYNC_INTERVAL` | `4h` | Systemd timer interval when `AUTO_SYNC=true` |
-| `REPO_URL` / `REPO_BRANCH` | `BreadJS/elnino` / `main` | Upstream exploit repo and branch |
-| `REQUIRED_FILES` | `index.html elfldr.elf` | Space-separated files verified on clone, sync, and `status` |
+| `DNS_LOG_QUERIES` | `false` | Log DNS queries to `journalctl -u dnsmasq` |
+| `AUTO_SYNC` | `false` | Enable periodic git sync timer |
+| `SYNC_INTERVAL` | `4h` | Systemd timespan when `AUTO_SYNC=true` |
+| `REPO_URL` / `REPO_BRANCH` | `BreadJS/elnino` / `main` | Upstream repo and branch (auto-updates `nginx` `sub_filter` rules) |
+| `REQUIRED_FILES` | `index.html elfldr.elf` | Space-separated files verified on clone, sync, pin, and `status` |
 
 ---
 
 ## Troubleshooting
 
-* **Installer refuses to run with `"Active SSH session terminates on wlan0"`:** Connect an Ethernet cable to the Pi, reconnect your SSH client to the Pi's `eth0` IP address, and re-run.
-* **PS5 cannot see the Wi-Fi network:** On the PS5, press **Options** in *Set Up Internet Connection* → **Wi-Fi Frequency Bands** → set to **Automatic** or **2.4 GHz**.
-* **PS5 shows `[elfldr.elf] Error reading HTTP payload`:** This means the jailbreak succeeded and `elfldr` is already listening on port `9021`, but an upstream URL changed outside `nginx`'s rewrite rule.
-  1. Push Payload Manager manually right away (no reboot needed): `ps5-ctl send /opt/elnino/payloads/pldmgr_*.elf`
-  2. Check `/opt/elnino/src/main.js` for the new URL and update the `sub_filter` line in `/etc/nginx/sites-available/elnino`.
-* **Checking live traffic when opening User's Guide:** Run `ps5-ctl logs web` in SSH while opening User's Guide on the PS5 to see incoming requests in real time.
-* **Need to revert everything cleanly:** Run `sudo ps5-ctl uninstall`. Original configs are restored, `wlan0` is handed back to NetworkManager/`dhcpcd`, and `/opt/elnino` (and `/opt/ps5-payloads` if created) are left intact unless you delete them manually.
+* **Installer aborts with `"AP_CIDR ... overlaps interface ..."`:** Your router already uses `192.168.50.0/24`. Re-run with `AP_CIDR=10.77.0.1/24`.
+* **Installer aborts with `"Active SSH session terminates on ..."`:** Reconnect via `eth0`, or if using VPN/Tailscale/second NIC pass `MGMT_IFACES="<iface>"`.
+* **PS5 shows `[elfldr.elf] Error reading HTTP payload`:** The exploit succeeded and `elfldr` is listening on port `9021`, but an upstream URL changed outside `nginx`'s rewrite rule.
+  1. Push Payload Manager manually (picking a single file, not a multi-file wildcard):
+     ```bash
+     ps5-ctl send "$(ls -1 /opt/elnino/payloads/pldmgr_*.elf | head -n1)"
+     ```
+  2. Check `sudo ps5-ctl status` for any `WARN unhandled URL` lines and add an extra `sub_filter` snippet under `/etc/pi-elnino-ap/nginx.d/custom-rewrite.conf`.
+* **Uninstall cleanly:** Run `sudo ps5-ctl uninstall` (or `sudo ps5-ctl uninstall --yes` non-interactively). Created files (including `/etc/hostapd/hostapd.conf` containing the Wi-Fi passphrase) are deleted, pre-existing backups are restored, only our managed `dhcpcd.conf` block is stripped, and `/opt/elnino` + `/opt/ps5-payloads` are retained unless removed manually.
